@@ -61,6 +61,8 @@ final class Game: ObservableObject {
     private var link: CADisplayLink?, gpu: GPU?, assets: Assets?, face: RadioFace?
     private(set) var drive: Drive?
     private var last = 0.0, titleLast = 0.0, carry = 0.0, dirty = true, mirrorAt = 0.0, crashDrawn = 0.0, meterAt = 0.0, lastPresent = 0.0
+    private let paceLock = NSLock()
+    private var paceInFlight = 0, paceGpuFreeAt = 0.0, paceGpuDur = 0.014, paceEncDur = 0.005
     private var returnMode = Mode.ready
     // run
     private var started = false, practice = false, previousBest: Double?, highWater = 0.0, savedAt = 0.0, online: OnlineBoard.Run?, soundReset = true, entering = false
@@ -344,9 +346,21 @@ final class Game: ObservableObject {
         let mirror = now - mirrorAt >= 1 / 30.0 - 0.002
         if present(mirror: mirror, { cb, out in d.frame.draw(cb, st: st, prior: prior, out: out, mirror: mirror) }), mirror { mirrorAt = now }
     }
-    /// never waits for the GPU: a late frame is skipped, the simulation goes on
+    /// never waits for the GPU: caps queue depth to 2 and submits just-in-time for minimal steering latency
     @discardableResult private func present(mirror: Bool = false, _ paint: (MTLCommandBuffer, MTLTexture) -> Void) -> Bool {
         guard let g = gpu, let layer, let d = drive, layer.bounds.width > 1 else { return false }
+        let nowMedia = CACurrentMediaTime()
+        let maxHz = Double(max(30, UIScreen.main.maximumFramesPerSecond))
+        let tickDt = 1.0 / (frameLimit > 0 ? min(Double(frameLimit), maxHz) : maxHz)
+        paceLock.lock()
+        let live = paceInFlight, freeAt = paceGpuFreeAt, enc = paceEncDur
+        paceLock.unlock()
+        // Keep at most 2 frames in flight (1 on GPU + 1 queued) so CAMetalLayer (3 drawables)
+        // never stalls the main thread on nextDrawable() and input lag never piles up 3 frames deep.
+        if live >= 2 { dirty = true; return false }
+        // Just-In-Time pacing: if waiting one display tick still finishes CPU encoding before the
+        // currently running GPU frame completes, wait so we sample fresher steering input without losing FPS.
+        if live == 1 && (nowMedia + tickDt + enc + 0.0015) < freeAt { dirty = true; return false }
         let k = layer.contentsScale; resolution.setPanel(CGSize(width: layer.bounds.width * k, height: layer.bounds.height * k))
         let (w, h) = resolution.size, size = CGSize(width: w, height: h)
         let measured = mode == .run && !atGrid
@@ -368,10 +382,11 @@ final class Game: ObservableObject {
         }
         let encodeStart = CACurrentMediaTime()
         g.nextFrame(); d.frame.resize(w, h); face?.flush(cb); paint(cb, drawable.texture)
+        let commitAt = CACurrentMediaTime()
         if let id {
             metrics.update(id) {
                 $0.wait = (encodeStart - waitStart) * 1000
-                $0.encode = (CACurrentMediaTime() - encodeStart) * 1000
+                $0.encode = (commitAt - encodeStart) * 1000
                 $0.draws = g.draws
             }
             #if !targetEnvironment(simulator)
@@ -381,10 +396,25 @@ final class Game: ObservableObject {
             }
             #endif
         }
+        paceLock.lock()
+        paceInFlight += 1
+        paceEncDur = paceEncDur * 0.8 + min(0.03, max(0.001, commitAt - encodeStart)) * 0.2
+        paceGpuFreeAt = max(commitAt, paceGpuFreeAt) + paceGpuDur
+        paceLock.unlock()
         cb.present(drawable)
         cb.addCompletedHandler { [weak self] b in
-            g.gate.signal(); guard measured else { return }
-            let ms = (b.gpuEndTime - b.gpuStartTime) * 1000, at = b.gpuEndTime
+            g.gate.signal()
+            let gpuDur = (b.gpuEndTime > b.gpuStartTime && b.gpuEndTime.isFinite && b.gpuStartTime.isFinite) ? (b.gpuEndTime - b.gpuStartTime) : 0
+            let doneAt = CACurrentMediaTime()
+            if let self {
+                self.paceLock.lock()
+                self.paceInFlight = max(0, self.paceInFlight - 1)
+                if gpuDur > 0.001 && gpuDur < 0.08 { self.paceGpuDur = self.paceGpuDur * 0.8 + gpuDur * 0.2 }
+                self.paceGpuFreeAt = self.paceInFlight == 0 ? doneAt : max(doneAt + 0.001, doneAt + self.paceGpuDur)
+                self.paceLock.unlock()
+            }
+            guard measured else { return }
+            let ms = gpuDur * 1000, at = b.gpuEndTime
             let failed = b.status == .error
             DispatchQueue.main.async {
                 guard let self else { return }
