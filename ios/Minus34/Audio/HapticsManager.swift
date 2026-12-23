@@ -28,26 +28,25 @@ struct HapticMixer {
 
     mutating func mix(_ f: HapticFrame, _ dt: Double) -> (intensity: Double, sharpness: Double) {
         metres = (metres + f.speed * dt).truncatingRemainder(dividingBy: 1e5); clock = (clock + dt).truncatingRemainder(dividingBy: 1e4)
-        duck *= exp(-dt * 11)
-        let rolling = ramp(1, 14, f.speed), rev = max(0, min(1, (f.rpm - 900) / 5400))
-        let grain = noise(metres / 0.55), lumps = noise(metres / 1.7 + 71), chatter = noise(clock * 23)
+        duck *= exp(-dt * 14)
+        let rolling = ramp(1.2, 12, f.speed)
+        guard rolling > 0.001 else { return (0, 0) }
+        let rev = max(0, min(1, (f.rpm - 1100) / 5200))
+        let grain = noise(metres / 0.65), lumps = noise(metres / 1.9 + 71)
+        let slipOver = max(0, (f.slip - 0.14) / 0.86)
         let layers: [(Double, Double)] = [
-            // engine: barely there at cruise, climbing under load towards the limiter
-            (0.06 + 0.05 * rev + 0.19 * f.load * pow(rev, 2.2), 0.06 + 0.42 * rev),
-            // packed snow is a faint fizz; ruts and washboard dig in
-            (rolling * (0.035 + 0.27 * f.rough) * (0.35 + 0.65 * grain), 0.24 + 0.22 * f.rough),
-            // deep snow: low, heavy, slow lumps
-            (0.46 * f.snow * (0.55 + 0.45 * lumps), 0.05),
-            // tyres letting go: grows and sharpens together, stuttering near the limit
-            (0.48 * pow(f.slip, 1.25) * (1 - 0.5 * f.slip * chatter), 0.32 + 0.58 * f.slip),
-            // hard braking pulses like ABS
-            (0.34 * ramp(0.5, 0.9, f.brake) * (sin(clock * 2 * .pi * 11) > 0 ? 1 : 0.15), 0.5),
-            // locked rear wheels grind
-            (0.2 * f.hand * (0.6 + 0.4 * chatter), 0.55),
+            // engine: quiet at cruise, warm low build only under throttle load near high RPM
+            (rolling * (0.02 + 0.09 * f.load * pow(rev, 2.0)), 0.08 + 0.22 * rev),
+            // road ruts: silent on smooth snow, organic texture over rough patches
+            (rolling * 0.18 * f.rough * (0.5 + 0.5 * grain), 0.18 + 0.15 * f.rough),
+            // deep snow: soft, heavy low drag
+            (rolling * 0.26 * f.snow * (0.6 + 0.4 * lumps), 0.05),
+            // tire slip / drift: smooth progressive feel once genuinely sliding (no harsh chatter)
+            (rolling * 0.26 * pow(slipOver, 1.3), 0.22 + 0.32 * slipOver),
         ]
         var power = 0.0, sum = 0.0, sharp = 0.0
         for (i, s) in layers { power += i * i; sum += i; sharp += i * s }
-        return (min(0.85, power.squareRoot()) * (1 - 0.65 * min(1, duck)), sum > 0 ? min(1, sharp / sum) : 0)
+        return (min(0.45, power.squareRoot()) * (1 - 0.35 * min(1, duck)), sum > 0 ? min(0.75, sharp / sum) : 0)
     }
 }
 
@@ -86,7 +85,6 @@ final class HapticsManager {
             guard on, supported else { return }
             if fresh {      // after a gap the counters say nothing about this moment; a late packet counts backwards
                 if Int8(bitPattern: f.hits &- p.hits) > 0 { strike(f.hit, f.hitLevel, now) }
-                if Int8(bitPattern: f.strokes &- p.strokes) > 0 { play([tick(0, 0.3, 0.45)], after: lag) }
                 if f.active && p.active && f.gear != p.gear && f.speed > 2 { shift(from: p.gear, to: f.gear) }
             }
             if f.active && timer == nil { run(now) }
@@ -174,9 +172,9 @@ final class HapticsManager {
         } catch { down() }
     }
     private func shift(from a: Int, to b: Int) {
-        if a > 0 && b > a { play([tick(0, 0.8, 0.85), tick(0.05, 0.4, 0.25)], after: lag, duck: 0.9) }              // kick, then the drive taking up
-        else if b > 0 && a > b { play([tick(0, 0.32, 0.4), tick(0.055, 0.52, 0.6)], after: lag, duck: 0.6) }        // blip
-        else { play([tick(0, 0.6, 0.2)], after: lag, duck: 0.5) }                                                   // in or out of reverse
+        if a > 0 && b > a { play([tick(0, 0.28, 0.35)], after: lag, duck: 0.25) }                                   // subtle upshift nudge
+        else if b > 0 && a > b { play([tick(0, 0.18, 0.3)], after: lag, duck: 0.15) }                               // gentle downshift
+        else { play([tick(0, 0.25, 0.2)], after: lag, duck: 0.2) }                                                  // in or out of reverse
     }
     private func strike(_ kind: UInt8, _ level: Double, _ now: Double) {
         let x = max(0, min(1, level)), crash = kind == 4
@@ -195,20 +193,13 @@ final class HapticsManager {
     }
 
     // MARK: controls
-    func tap() { queue.async { self.play([self.tick(0, 0.5, 0.6)]) } }
-    func success() { queue.async { self.play([self.tick(0, 0.55, 0.5), self.tick(0.13, 0.7, 0.6), self.tick(0.26, 1, 0.7)]) } }
-    /// ratchet clicks on the way up, one soft drop on release
+    func tap() { queue.async { self.play([self.tick(0, 0.22, 0.5)]) } }
+    func success() { queue.async { self.play([self.tick(0, 0.4, 0.45), self.tick(0.13, 0.55, 0.55), self.tick(0.26, 0.75, 0.6)]) } }
+    /// single crisp press feel; silent on release so touch buttons stay clean
     func handbrake(_ pulled: Bool) {
-        queue.async { [self] in play(pulled ? [tick(0, 0.4, 0.7), tick(0.03, 0.55, 0.75), tick(0.062, 0.8, 0.6)] : [tick(0, 0.45, 0.25)], duck: 0.5) }
+        guard pulled else { return }
+        queue.async { [self] in play([tick(0, 0.28, 0.55)]) }
     }
-    /// Main thread. Ticks as a dragging thumb passes the middle; exactly 0 means it was lifted, which stays silent.
-    func steer(_ v: Double) {
-        let next = v > 0.05 ? 1 : v < -0.05 ? -1 : 0
-        guard next != side else { return }
-        let now = CACurrentMediaTime(), leaving = side == 0
-        side = next
-        if leaving || v == 0 || now - detentAt < 0.09 { return }
-        detentAt = now
-        queue.async { self.play([self.tick(0, 0.38, 0.8)]) }
-    }
+    /// Steering stays smooth and silent — real grip feedback comes from tire slip in the bed.
+    func steer(_ v: Double) {}
 }
