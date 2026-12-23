@@ -1,0 +1,25 @@
+−34° — Native iOS Port (Swift + Metal)
+
+Upstream Game Rights
+--------------------
+The original game −34° Endless Rally / Северный лес, including its game design,
+visual assets, shaders, physics, audio, UI, and branding, is:
+  Copyright © 2026 imperatoranton. All rights reserved.
+
+All use of upstream code and materials remains strictly governed by the root
+LICENSE (../LICENSE) and THIRD_PARTY.md (../THIRD_PARTY.md).
+
+Native iOS Port Rights
+----------------------
+Original Swift, SwiftUI, and Metal port implementation and GPU optimizations:
+  Copyright © 2026 Jan Dries (janibert1). All rights reserved.
+
+Because this port is a derivative of −34° Endless Rally:
+- GitHub users may view and fork this repository under GitHub's Terms of Service
+  and build it locally for personal experimentation on their own devices.
+- Redistribution of the game, publishing compiled builds (including .ipa files),
+  uploading to the App Store or third-party app stores, or commercial use is NOT
+  permitted without prior written permission from both imperatoranton (for the
+  game and its assets) and Jan Dries (for the native iOS port code).
+- The original author of −34° (imperatoranton) is welcome to inspect, discuss,
+  or request upstream integration of any optimizations or port code here.

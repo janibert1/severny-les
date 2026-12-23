@@ -2,7 +2,7 @@
 
 Experimental native iOS port of [imperatoranton/severny-les](https://github.com/imperatoranton/severny-les) written in Swift, SwiftUI, and Metal.
 
-All original game design, assets, shaders, audio, UI, and rights belong to **imperatoranton** (`@mamon.xx`). See the root [LICENSE](../LICENSE) and [THIRD_PARTY.md](../THIRD_PARTY.md) — this fork is strictly for personal experimentation and sharing proposed improvements with the original author.
+All original game design, assets, shaders, audio, UI, and rights belong to **imperatoranton** (`@mamon.xx`). See [ios/LICENSE](LICENSE), the root [LICENSE](../LICENSE), and [THIRD_PARTY.md](../THIRD_PARTY.md) — this fork is strictly for personal experimentation on your own device and sharing proposed improvements with the original author. No compiled `.ipa` builds are distributed here without upstream permission.
 
 ## Building with Xcode
 
