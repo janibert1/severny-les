@@ -15,6 +15,7 @@ final class FrameRenderer {
     private(set) var cam = Camera(), wc = Camera(), bodyQ = DQ.one
     private var camP = D3(0, 0, 0), camE = D3(0, 0, 0)
     private var landscape: Tex, landDepth: Tex, cockpit: Tex, cockDepth: MTLTexture?, landDist: MTLTexture?
+    private let glare: Tex
     private let meter: Tex, film: Tex, slush: Tex, bladeTex: Tex
     private let meterMat: GMat, fxMat: GMat, filmMat: GMat, slushMat: GMat
     private let quad: Geo, flipped: Geo, unit: Geo
@@ -25,6 +26,8 @@ final class FrameRenderer {
         A = assets; gpu = assets.gpu; self.world = world; U = assets.U; L = assets.L
         cabin = CabinRenderer(assets: assets, sprint: !world.road.endless); glass = GlassSim()
         landscape = U["tex"]!.tex!; landDepth = U["depth"]!.tex!; cockpit = U["inside"]!.tex!
+        // every renderer on these assets draws with the one lens material, so they share its textures
+        glare = A.mat[110]!.uniforms["glare"]?.tex ?? assets.gpu.target(1, 1, Self.hdr)
         meter = U["lightMeter"]!.tex!; meter.mtl = gpu.target(6, 1, Self.hdr).mtl
         film = U["film"]!.tex!; film.mtl = gpu.target(2304, 864, .rgba8Unorm).mtl
         slush = U["slushMap"]!.tex!; slush.mtl = gpu.target(2304, 1376, .rgba8Unorm).mtl
@@ -38,6 +41,11 @@ final class FrameRenderer {
             return g
         }
         quad = plane(1, false); flipped = plane(1, true); unit = plane(0.5, false)
+        if fxMat.uniforms["lattice"] == nil {
+            let table = Uni(), soft = Uni()
+            table.tex = Self.makeLattice(gpu); soft.tex = glare
+            fxMat.uniforms["lattice"] = table; fxMat.uniforms["glare"] = soft
+        }
         L["fogLimit"]!.x = L["fogLimit"]!.x
     }
     func replaceWorld(_ w: WorldRenderer) { world = w }
@@ -50,6 +58,7 @@ final class FrameRenderer {
         U["sensorCrop"]!.set(crop.0, crop.1); U["readRows"]!.set(D4(1, 0, 0, Double(h))); U["noiseOrigin"]!.x = 0; U["directFinish"]!.x = 1
         landscape.mtl = gpu.target(w, h, Self.hdr).mtl; landDepth.mtl = gpu.target(w, h, .depth32Float).mtl
         cockpit.mtl = gpu.target(w, h, Self.hdr).mtl; cockDepth = gpu.transientDepth(w, h); landDist = gpu.transientR32(w, h)
+        glare.mtl = gpu.target((w + 7) / 8, (h + 7) / 8, Self.hdr).mtl
         cabin.prepareSweepTargets(height: h)
         project()
     }
@@ -154,6 +163,7 @@ final class FrameRenderer {
         cabin.drawCockpit(cb, cam, color: cockpit.mtl, depth: cockDepth!, phase: glass.phase, t: t, blur: !peek)
         cabin.drawShutter(cb, cam)
         drawMeter(cb, st)
+        drawGlare(cb)
         if !peek { flushFilm(cb, t) }
         if menuGlass { drawMenuGlass(cb, out) } else { final(cb, out) }
     }
@@ -222,6 +232,87 @@ final class FrameRenderer {
         }
         let p = Pass(gpu, cb, camera: Self.one, color: meter.mtl, depth: nil, clear: CabinRenderer.clearZero, label: "light meter")
         p.draw(meterMat, quad, model: .identity, side: 2)
+        p.end()
+    }
+
+    // MARK: lens helpers
+    /// The glass grain hashes integer cells, so one table of exact values replaces four hashes per lookup.
+    private static func makeLattice(_ gpu: GPU) -> Tex {
+        let t = gpu.target(1024, 512, .r32Float).mtl
+        let o = MTLCompileOptions(); o.languageVersion = .version2_3
+        let lib = try! gpu.device.makeLibrary(source: """
+        #include <metal_stdlib>
+        using namespace metal;
+        vertex float4 lattice_vs(uint i [[vertex_id]]) { return float4(i == 1 ? 3.0f : -1.0f, i == 2 ? 3.0f : -1.0f, 0.0f, 1.0f); }
+        fragment float4 lattice_fs(float4 at [[position]]) {
+            int2 c = int2(at.xy);
+            float2 a = float2(int2(c.x < 512 ? c.x : c.x - 1024, c.y < 256 ? c.y : c.y - 512));
+            float3 p = fract(a.xyx * float3(0.103100001811981201171875f, 0.10300000011920928955078125f, 0.097300000488758087158203125f));
+            p += float3(dot(p, p.yzx + float3(33.3300018310546875f)));
+            return float4(fract((p.x + p.y) * p.z));
+        }
+        """, options: o)
+        let d = MTLRenderPipelineDescriptor()
+        d.vertexFunction = lib.makeFunction(name: "lattice_vs"); d.fragmentFunction = lib.makeFunction(name: "lattice_fs")
+        d.colorAttachments[0].pixelFormat = .r32Float
+        let q = MTLRenderPassDescriptor(), a = q.colorAttachments[0]!
+        a.texture = t; a.loadAction = .dontCare; a.storeAction = .store
+        let cb = gpu.queue.makeCommandBuffer()!, e = cb.makeRenderCommandEncoder(descriptor: q)!
+        e.setRenderPipelineState(try! gpu.device.makeRenderPipelineState(descriptor: d))
+        e.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        e.endEncoding(); cb.commit()
+        return Tex(t, gpu.sampler(wrapS: 1000, wrapT: 1000, mag: 1003, min: 1003))
+    }
+    /// Broad lamp glow and lens ghosts vary slowly over the screen; a small target holds them for the lens pass.
+    private lazy var glarePipe: MTLRenderPipelineState = {
+        let lib = try! gpu.device.makeLibrary(source: """
+        #include <metal_stdlib>
+        using namespace metal;
+        struct GlareU { float4 glows[6]; float4 crop; };
+        struct GlareV { float4 at [[position]]; float2 uv; };
+        vertex GlareV glare_vs(uint i [[vertex_id]]) {
+            float2 q = float2(i == 1 ? 3.0f : -1.0f, i == 2 ? 3.0f : -1.0f);
+            return { float4(q, 0.0f, 1.0f), float2(0.5f + 0.5f * q.x, 0.5f - 0.5f * q.y) };
+        }
+        fragment half4 glare_fs(GlareV in [[stage_in]], constant GlareU& U [[buffer(0)]], texture2d<float> lightMeter [[texture(0)]]) {
+            const float LOG2E = 1.442695f;
+            float2 aspect = float2(1.777778f, 1.0f) * U.crop.xy;
+            float2 q = (in.uv - 0.5f) * aspect;
+            float3 result = float3(0.0f);
+            for (int i = 0; i < 6; i++) {
+                float4 lamp = U.glows[i];
+                if (lamp.w == 0.0f) continue;
+                float3 meter = lightMeter.read(uint2(uint(i), 0u), 0).xyz;
+                float energy = dot(meter, float3(0.22f, 0.69f, 0.09f));
+                if (energy < 5e-5f) continue;
+                float2 axis = (lamp.xy - 0.5f) * aspect;
+                float2 p = (in.uv - lamp.xy) * aspect;
+                float vis = clamp(125.0f * lamp.z * U.crop.x, 0.28f, 1.35f) / (0.75f + 0.42f * energy);
+                float3 ghost = float3(length(q + axis * 0.46f), length(q + axis * 0.48f), length(q + axis * 0.50f));
+                float3 ring = (ghost - 0.052f) * 69.0f;
+                float3 echo = float3(length(q - axis * 0.34f), length(q - axis * 0.36f), length(q - axis * 0.38f));
+                float2 gFar = q + axis * 0.91f;
+                result += (meter * vis) * (0.056f * exp2(length(p) * (-13.0f * LOG2E))
+                    + float3(0.018f, 0.035f, 0.038f) * exp2((-echo * echo) * (1180.0f * LOG2E))
+                    + float3(0.007f, 0.021f, 0.018f) * exp2((-ring * ring) * LOG2E)
+                    + float3(0.006f, 0.009f, 0.012f) * exp2(dot(gFar, gFar) * (-105.0f * LOG2E)));
+            }
+            return half4(half3(result), 1.0h);
+        }
+        """, options: nil)
+        let d = MTLRenderPipelineDescriptor()
+        d.vertexFunction = lib.makeFunction(name: "glare_vs"); d.fragmentFunction = lib.makeFunction(name: "glare_fs")
+        d.colorAttachments[0].pixelFormat = Self.hdr
+        return try! gpu.device.makeRenderPipelineState(descriptor: d)
+    }()
+    private func drawGlare(_ cb: MTLCommandBuffer) {
+        let p = Pass(gpu, cb, camera: Self.one, color: glare.mtl, depth: nil, label: "glare")
+        var u: [Float] = Array(U["glows"]!.f.prefix(24)) + [Float(crop.0), Float(crop.1), 0, 0]
+        p.enc.setRenderPipelineState(glarePipe)
+        p.enc.setFragmentBytes(&u, length: 112, index: 0)
+        p.enc.setFragmentTexture(meter.mtl, index: 0)
+        p.enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        gpu.draws += 1
         p.end()
     }
 

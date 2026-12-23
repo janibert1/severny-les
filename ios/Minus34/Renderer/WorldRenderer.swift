@@ -92,10 +92,15 @@ final class WorldRenderer {
     private var curve = false
     var fogSteps = 6
     private let windU = Uni([0, 1])
+    /// linear colour of each sorted lamp, worked out once per frame instead of per pixel
+    private let lampTint: Uni
 
     init(assets: Assets, side: Roadside, language: String) {
         A = assets; gpu = assets.gpu; self.side = side; road = side.road; L = assets.L
         let gpu = self.gpu, cols = RoadMesh.cols, span = RoadMesh.span
+        // One uniform for every world built on these assets. It must be bound before the road material is cloned.
+        lampTint = assets.mat.values.compactMap { $0.uniforms["lampTint"] }.first ?? Uni([Float](repeating: 0, count: 24))
+        for m in assets.mat.values where m.uniforms["lamps"] != nil { m.uniforms["lampTint"] = lampTint }
         // --- road index buffers
         var ix: [UInt16] = []; ix.reserveCapacity(span * (cols - 1) * 6)
         for j in 0..<span { for i in 0..<(cols - 1) { let p = j * cols + i, r = p + cols; ix += [p, p + 1, r + 1, p, r + 1, r].map { UInt16($0) } } }
@@ -193,7 +198,7 @@ final class WorldRenderer {
         base.uniforms["snowGrain"]!.tex!.mtl = t
         if !road.endless { snowProfileSprint() }
         ensure(0)
-        _ = (occluderPipe, baseFogPipe3D, lampSpherePipe, lampFullPipe)
+        _ = (occluderPipe, baseFogPipe3D, baseFogLampPipe3D, lampSpherePipe, lampFullPipe)
         if road.endless { prepareSignPipelines() }
     }
     private static func snowBytes(_ r: RoadSystem) -> [UInt8] { if let b = r.snowGrain { return b }; let b = r.surface.snowTexture(); r.snowGrain = b; return b }
@@ -278,28 +283,46 @@ final class WorldRenderer {
             treeBins[j].colours.append(SIMD3<Float>(colours[3 * i], colours[3 * i + 1], colours[3 * i + 2]))
         }
     }
-    private func flushTrees(_ p: Pass, shadow: Bool, rear: Bool) {
+    private var treeSlices = [Pass.InstanceSlice?](repeating: nil, count: 28)
+    private func treeSlice(_ j: Int) -> Pass.InstanceSlice {
+        let n = treeBins[j].matrices.count, (buffer, at, ptr) = gpu.alloc(n * 76)
+        treeBins[j].matrices.withUnsafeBytes { _ = memcpy(ptr, $0.baseAddress!, n * 64) }
+        for i in 0..<n {
+            var c = treeBins[j].colours[i]
+            memcpy(ptr + 64 * n + 12 * i, &c, 12)
+        }
+        return Pass.InstanceSlice(buffer: buffer, offset: at, count: n)
+    }
+    private func clearTrees(_ j: Int) {
+        treeBins[j].matrices.removeAll(keepingCapacity: true)
+        treeBins[j].colours.removeAll(keepingCapacity: true)
+    }
+    private func shadowTrees(_ p: Pass) {
         for j in treeBins.indices where !treeBins[j].matrices.isEmpty {
-            let k = j % 14, n = treeBins[j].matrices.count
-            let (buffer, at, ptr) = gpu.alloc(n * 76)
-            treeBins[j].matrices.withUnsafeBytes { _ = memcpy(ptr, $0.baseAddress!, n * 64) }
-            for i in 0..<n {
-                var c = treeBins[j].colours[i]
-                memcpy(ptr + 64 * n + 12 * i, &c, 12)
+            let slice = treeSlice(j)
+            for (i, v) in variants[j % 14].enumerated() {
+                let g = treeBins[j].meshes[i]
+                if let l = leafShadow[v.1.id] { p.draw(l, g, model: .identity, slice: slice) }
+                else { p.draw(depthInst, g, model: .identity, depthOnly: true, slice: slice) }
             }
-            let slice = Pass.InstanceSlice(buffer: buffer, offset: at, count: n)
-            for (i, v) in variants[k].enumerated() {
-                var g = treeBins[j].meshes[i], m = v.1
-                if shadow {
-                    if let l = leafShadow[m.id] { p.draw(l, g, model: .identity, slice: slice) }
-                    else { p.draw(depthInst, g, model: .identity, depthOnly: true, slice: slice) }
-                } else {
-                    if rear && k < 9 { if i == 0 { g = treeBins[j].meshes[2] } else if j >= 14 { g = treeBins[j].meshes[3]; m = far } }
-                    p.draw(m, g, model: .identity, slice: slice, writeColor1: true)
-                }
-            }
-            treeBins[j].matrices.removeAll(keepingCapacity: true)
-            treeBins[j].colours.removeAll(keepingCapacity: true)
+            clearTrees(j)
+        }
+    }
+    /// Trunks and stumps have no holes: drawn first, they hide the road and leaves behind them before shading.
+    private func solidTrees(_ p: Pass, rear: Bool) {
+        for j in treeBins.indices where !treeBins[j].matrices.isEmpty {
+            let k = j % 14, slice = treeSlice(j)
+            treeSlices[j] = slice
+            if k < 10 { p.draw(variants[k][0].1, treeBins[j].meshes[rear && k < 9 ? 2 : 0], model: .identity, slice: slice, writeColor1: true) }
+        }
+    }
+    /// Leaf cards discard pixels, so they come after everything solid.
+    private func leafTrees(_ p: Pass) {
+        for j in treeBins.indices where !treeBins[j].matrices.isEmpty {
+            let k = j % 14, slice = treeSlices[j]!
+            if k >= 10 { p.draw(variants[k][0].1, treeBins[j].meshes[0], model: .identity, slice: slice, writeColor1: true) }
+            else if k < 9 { p.draw(j >= 14 ? far : variants[k][1].1, treeBins[j].meshes[j >= 14 ? 3 : 1], model: .identity, slice: slice, writeColor1: true) }
+            clearTrees(j)
         }
     }
 
@@ -376,12 +399,21 @@ final class WorldRenderer {
         func rank(_ l: D4) -> Double { let b = l.z + st.s; return abs(b) + (b > 70 ? 25 * 2.7 : 0) }
         sorted = side.poles.lamps.filter { $0.active && $0.lit && $0.light.w >= 0 }.map { $0.light }.sorted { let a = rank($0), b = rank($1); return a != b ? a < b : $0.z > $1.z }
         while sorted.count < 6 { sorted.append(D4(0, 4096, 4096 + 32 * Double(sorted.count), -1)) }
-        for i in 0..<6 { L["lamps"]!.set(sorted[i], at: i) }
+        for i in 0..<6 {
+            L["lamps"]!.set(sorted[i], at: i)
+            lampTint.set(D4(Self.surfaceTint(sorted[i].w), 0), at: i)
+        }
         let s = st.s, sky = 0.45 + 0.21 * cos(0.031 * s - 0.46) + 0.12 * sin(0.069 * s)
         L["skyGlow"]!.x = sky
         L["clearing"]!.x = smoothEdge(1, 23, (road.gladeWidth(s, side: -1) + road.gladeWidth(s, side: 1)) * 0.5)
         background = D3(0.035 + 0.104 * sky, 0.044 + 0.106 * sky, 0.061 + 0.109 * sky)
         flakes.update(st, road)
+    }
+    /// lampSurfaceColor of the road and tree shaders
+    private static func surfaceTint(_ kind: Double) -> D3 {
+        if kind > 1.5 { return (kind < 2.5 ? rose : lanternFirst + (lanternLast - lanternFirst) * ((kind - 3) / 9)) * 1.29 }
+        let white = D3(0.84, 0.888, 0.966), amber = D3(1.47, 0.69, 0.198)
+        return white + (amber - white) * kind
     }
     private(set) var background = D3(0, 0, 0)
     static func lanternBend(_ m: Double) -> Double {
@@ -444,14 +476,17 @@ final class WorldRenderer {
     }
 
     // MARK: shadow atlas
-    private func casters(_ p: Pass, _ near: Double, _ far: Double) {
-        let fr = Frustum(p.camera.viewProjection)
+    /// `cull` may see less than the tile's own camera when nothing reads the rest.
+    private func casters(_ p: Pass, _ cull: Camera, _ near: Double, _ far: Double) {
+        let fr = Frustum(cull.viewProjection)
         for (i, b) in blocks.enumerated() where side.forest.blocks[i].start != nil && b.start <= far && b.start + 36 >= near {
             for part in b.parts where fr.contains(D3(part.sphere.x, part.sphere.y, part.sphere.z), part.sphere.w) {
                 addTrees(part, fr, far: false)
             }
         }
-        flushTrees(p, shadow: true, rear: false)
+        shadowTrees(p)
+        // only road rows between the nearest and farthest corner of the view can cast
+        let span = Self.stations(cull), near = max(near, span.lo - 0.6), far = min(far, span.hi + 0.6)
         let rows = shadowCount / shadowStride
         for t in tiles where t.id != nil {
             let from = max(0, Int(floor((near - t.start) * 7 / 3)) - 1), last = min(rows, Int(ceil((far - t.start) * 7 / 3)) + 1)
@@ -467,9 +502,16 @@ final class WorldRenderer {
         }
         if markers.instances > 0 { p.draw(depthInst, markers, model: .identity, depthOnly: true) }
     }
-    private func tile(_ cb: MTLCommandBuffer, _ cam: Camera, _ x: Int, _ y: Int, _ tex: MTLTexture, _ near: Double, _ far: Double) -> M4 {
+    /// Stations covered by the corners of a camera's view.
+    private static func stations(_ cam: Camera) -> (lo: Double, hi: Double) {
+        let inv = cam.viewProjection.inverse
+        var a = Double.infinity, z = -Double.infinity
+        for i in 0..<8 { let v = -inv.point(D3(i & 1 != 0 ? 1 : -1, i & 2 != 0 ? 1 : -1, i & 4 != 0 ? 1 : -1)).z; a = min(a, v); z = max(z, v) }
+        return (a, z)
+    }
+    private func tile(_ cb: MTLCommandBuffer, _ cam: Camera, _ x: Int, _ y: Int, _ tex: MTLTexture, _ near: Double, _ far: Double, cull: Camera? = nil) -> M4 {
         let p = Pass(gpu, cb, camera: cam, color: nil, depth: tex, storeDepth: true, label: "shadow tile")
-        casters(p, near, far)
+        casters(p, cull ?? cam, near, far)
         p.end()
         let b = cb.makeBlitCommandEncoder()!
         b.copy(from: tex, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(), sourceSize: MTLSize(width: tex.width, height: tex.height, depth: 1), to: atlas.mtl, destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOrigin(x: x, y: y, z: 0))
@@ -505,7 +547,9 @@ final class WorldRenderer {
         let r = M4.lookAt(eye: e, target: e + aimD + D3(0, 0.045, 0), up: D3(0, 1, 0))
         c.world = M4(columns: (D4(r.columns.0, 0), D4(r.columns.1, 0), D4(r.columns.2, 0), D4(e, 1)))
         L["beamSpan"]!.x = Double(N) / Double(N * 2)
-        L["beamClip"]!.set(tile(cb, c, 0, 0, beamDepth, st.s - 73, st.s + 73))
+        // the shaders ignore this map beyond 60 m
+        var reach = c; reach.projection = .perspective(fov: 55, aspect: 2, near: 0.34, far: 60.6)
+        L["beamClip"]!.set(tile(cb, c, 0, 0, beamDepth, st.s - 73, st.s + 73, cull: reach))
     }
     var aimD = D3(0, 0, -1)
     /// force every cached lamp tile to be redrawn
@@ -527,6 +571,11 @@ final class WorldRenderer {
         }
     }
 
+    private lazy var strictDepth: MTLDepthStencilState = {
+        let d = MTLDepthStencilDescriptor(); d.depthCompareFunction = .less; d.isDepthWriteEnabled = true
+        return gpu.device.makeDepthStencilState(descriptor: d)!
+    }()
+
     // MARK: colour pass
     func draw(_ p: Pass, st: Motion, rear: Bool, belowModel: M4? = nil) {
         let s = st.s, cam = p.camera, fr = Frustum(cam.viewProjection), curved = curve
@@ -534,11 +583,21 @@ final class WorldRenderer {
         if let b = belowModel { p.draw(below.mats[0], below.geo!, model: b); drawCabinOccluder(p, b) }
         // road rows inside the view
         var lo = s - 121, hi = s + 121
-        let inv = cam.viewProjection.inverse
-        var a = Double.infinity, z = -Double.infinity
-        for i in 0..<8 { let v = -inv.point(D3(i & 1 != 0 ? 1 : -1, i & 2 != 0 ? 1 : -1, i & 4 != 0 ? 1 : -1)).z; a = min(a, v); z = max(z, v) }
-        lo = max(lo, a - 0.6); hi = min(hi, z + 0.6)
+        let seen = Self.stations(cam)
+        lo = max(lo, seen.lo - 0.6); hi = min(hi, seen.hi + 0.6)
         let from = Int(floor(lo * 7)), to = Int(ceil(hi * 7)), stride = (RoadMesh.cols - 1) * 6, rim = curved && L["fogLimit"]!.x > 65
+        if !curved {
+            for b in blocks where b.start < s + 121 && b.start + 36 > s - 120 {
+                let distant = abs(b.start + 18 + cam.world.position.z) > 33
+                for part in b.parts where !(rear && part.kind == 9) && fr.contains(D3(part.sphere.x, part.sphere.y, part.sphere.z), part.sphere.w) {
+                    addTrees(part, fr, far: rear && distant && part.kind < 9)
+                }
+            }
+            solidTrees(p, rear: rear)
+            // Where road and trunk have the same depth the trunk still wins, as if it were drawn last.
+            // Pass keeps this state for the road, whose material has the same depth flags.
+            p.enc.setDepthStencilState(strictDepth)
+        }
         for i in tiles.indices {
             guard let id = tiles[i].id else { continue }
             let first = id * RoadMesh.span, r0 = max(0, from - first), r1 = min(RoadMesh.span, to - first)
@@ -561,12 +620,12 @@ final class WorldRenderer {
                 p.draw(rimMat, tiles[i].rim!, model: .identity, first: r0 * 120, count: (r1 - r0) * 120)
             }
         }
-        for b in blocks where b.start < s + 121 && b.start + 36 > s - 120 {
+        if !curved { p.resetState() }
+        for b in blocks where curved && b.start < s + 121 && b.start + 36 > s - 120 {
             let distant = abs(b.start + 18 + cam.world.position.z) > 33
             for part in b.parts where fr.contains(D3(part.sphere.x, part.sphere.y, part.sphere.z), part.sphere.w) {
                 let k = part.kind
                 if rear && k == 9 { continue }
-                if !curved { addTrees(part, fr, far: rear && distant && k < 9); continue }
                 for (j, v) in variants[k].enumerated() {
                     var g = part.geo[j], m = v.1
                     if rear && k < 9 { if j == 0 { g = part.geo[2] } else if distant { g = part.geo[3]; m = far } }
@@ -574,7 +633,6 @@ final class WorldRenderer {
                 }
             }
         }
-        if !curved { flushTrees(p, shadow: false, rear: rear) }
         var bulbs: [(Double, GMat, M4)] = []
         for l in side.poles.lamps where l.active {
             let m = M4(l.pose), k = l.side, x = -k * l.boom
@@ -594,6 +652,7 @@ final class WorldRenderer {
         }
         if markers.instances > 0 { p.draw(markerMat, markers, model: .identity, prog: curved ? nil : 209, writeColor1: !curved) }
         if chevrons.instances > 0 { p.draw(chevronMat, chevrons, model: .identity, prog: curved ? nil : 250, writeColor1: !curved) }
+        if !curved { leafTrees(p) }
         if let f = flags { p.draw(poleFlag, f, model: .identity, writeColor1: !curved) }
         p.draw(skyMat, sky.geo!, model: .identity, prog: curved ? nil : 210, writeColor1: !curved)
         if !curved { drawDeferredFog3D(p) }
@@ -764,10 +823,64 @@ final class WorldRenderer {
             return { float4(q.x, -q.y, 0.0f, 1.0f), wp.xyz / wp.w - U.cameraPos.xyz };
         }
 
+        constant bool nearLamp [[function_constant(0)]];
+        static inline float3 lamp_air(float3 r, float len, constant LampFog3DU& U, depth2d<float> winterDepth, sampler winterDepthSmplr) {
+            float3 rel = U.cachedRay.xyz;
+            float along = dot(rel, r);
+            float3 h = rel - r * along;
+            float h2 = dot(h, h);
+            if ((h2 >= 169.0f) | (along < -13.0f) | (along > len + 13.0f)) return float3(0.0f);
+            float span = sqrt(169.0f - h2);
+            float start = fast::max(-along, -span);
+            float finish = fast::min(span, len - along);
+            if (start >= finish) return float3(0.0f);
+            float b = sqrt(h2 + 0.105f);
+            // one arc tangent for the whole arc; its twelfth is small enough for a short tangent series
+            float spanAng = atan2(b * (finish - start), b * b + start * finish);
+            float e = spanAng * (1.0f / 12.0f), e2 = e * e;
+            float hs = e * (1.0f + e2 * (0.33333333f + e2 * (0.13333333f + e2 * 0.05396825f)));
+            float tlo = start / b;
+            float t = (tlo + hs) / (1.0f - tlo * hs);
+            float dt = 2.0f * hs / (1.0f - hs * hs);
+            float3 p = U.lamp.xyz - h;
+            float4 qp = U.clipCol3 + U.clipDiag * p.xzyy;
+            float4 qv = U.clipDiag * r.xzyy;
+            float4 rect = U.lampTile;
+            float integral = 0.0f;
+            for (int k = 0; k < 6; k++) {
+                float z = b * t;
+                t = (t + dt) / (1.0f - t * dt);
+                float len2 = h2 + z * z;
+                float inv = rsqrt(len2 + 0.01f);
+                half cone = smoothstep(-0.12h, 0.73h, half((h.y - r.y * z) * inv));
+                half phase = 1.0h / (1.13h + half((0.62f * z) * inv));
+                half falloff = 1.0h - smoothstep(20.0h, 169.0h, half(len2));
+                half lit = 1.0h;
+                float4 q = qp + qv * z;
+                if ((q.w > 0.3f) & (fast::max(abs(q.x), abs(q.y)) < q.w)) {
+                    float invW = 1.0f / q.w;
+                    float3 ndc = q.xyz * invW;
+                    float2 uv = rect.xy + fast::clamp(float2(0.5f) + ndc.xy * 0.5f, float2(0.004f), float2(0.996f)) * rect.zw;
+                    half vis = half(winterDepth.sample_compare(winterDepthSmplr, uv, ndc.z * 0.5f + 0.4998f));
+                    lit = mix(vis, 1.0h, smoothstep(0.84h, 1.0h, half(fast::max(abs(ndc.x), abs(ndc.y)))));
+                }
+                integral += float(((lit * falloff) * phase) * (0.4h + 0.87h * cone));
+            }
+            float airTime = U.misc.x;
+            float density = (1.0f + 0.115f * sin(dot(p, float3(0.71f, 0.91f, 0.31f)) - 0.55f * airTime))
+                          + 0.07f * sin(dot(p, float3(-1.30f, 1.08f, 0.63f)) - 0.33f * airTime);
+            half3 tint = (U.lamp.w > 1.5f)
+                ? streetHue(U.lamp.w) * 1.34h
+                : mix(half3(0.86h, 0.917h, 1.0h), half3(1.54h, 0.67h, 0.193h), half(U.lamp.w));
+            return float3(tint) * (((((0.155f * density) * integral) * spanAng) / (b * 6.0f)) * U.cachedRay.w);
+        }
         fragment float4 base_fog_fs3(FogVOut in [[stage_in]],
                                      float4 c [[color(0)]],
                                      float len [[color(1)]],
-                                     constant BaseFogU& U [[buffer(0)]]) {
+                                     constant BaseFogU& U [[buffer(0)]],
+                                     constant LampFog3DU& N [[buffer(1), function_constant(nearLamp)]],
+                                     depth2d<float> winterDepth [[texture(0), function_constant(nearLamp)]],
+                                     sampler winterDepthSmplr [[sampler(0), function_constant(nearLamp)]]) {
             if (len <= 0.0f) discard_fragment();
             float3 r = fast::normalize(in.ray);
             float scatter = fast::max(0.0f, dot(U.aimSky.xyz, r));
@@ -799,6 +912,8 @@ final class WorldRenderer {
             float through = transmittance(len, U.aimSky.w, U.cameraPos.w);
             float low = 1.0f - smoothstep(-0.035f, 0.225f, r.y);
             float3 air = float3(0.0002f, 0.00029f, 0.00044f) + float3(0.00155f, 0.00185f, 0.00215f) * (U.clearAir.x * low);
+            // the lamp overhead fills the view: adding it here saves a second full-screen blend
+            if (nearLamp) haze += lamp_air(r, len, N, winterDepth, winterDepthSmplr);
             return float4(((c.xyz * through) + haze) + (air * (1.0f - through)), 1.0f);
         }
 
@@ -825,69 +940,25 @@ final class WorldRenderer {
                                      depth2d<float> winterDepth [[texture(0)]],
                                      sampler winterDepthSmplr [[sampler(0)]]) {
             if (len <= 0.0f) discard_fragment();
-            float3 r = fast::normalize(in.ray);
-            float3 rel = U.cachedRay.xyz;
-            float along = dot(rel, r);
-            float3 h = rel - r * along;
-            float h2 = dot(h, h);
-            if ((h2 >= 169.0f) | (along < -13.0f) | (along > len + 13.0f)) discard_fragment();
-            float span = sqrt(169.0f - h2);
-            float start = fast::max(-along, -span);
-            float finish = fast::min(span, len - along);
-            if (start >= finish) discard_fragment();
-            float b = sqrt(h2 + 0.105f);
-            float lo = atan(start / b);
-            float hi = atan(finish / b);
-            float spanAng = hi - lo;
-            float stepAng = spanAng * (1.0f / 6.0f);
-            float t = tan(lo + stepAng * 0.5f);
-            float dt = tan(stepAng);
-            float3 p = U.lamp.xyz - h;
-            float4 qp = U.clipCol3 + U.clipDiag * p.xzyy;
-            float4 qv = U.clipDiag * r.xzyy;
-            float4 rect = U.lampTile;
-            float integral = 0.0f;
-            for (int k = 0; k < 6; k++) {
-                float z = b * t;
-                t = (t + dt) / (1.0f - t * dt);
-                float len2 = h2 + z * z;
-                float inv = rsqrt(len2 + 0.01f);
-                half cone = smoothstep(-0.12h, 0.73h, half((h.y - r.y * z) * inv));
-                half phase = 1.0h / (1.13h + half((0.62f * z) * inv));
-                half falloff = 1.0h - smoothstep(20.0h, 169.0h, half(len2));
-                half lit = 1.0h;
-                float4 q = qp + qv * z;
-                if ((q.w > 0.3f) & (fast::max(abs(q.x), abs(q.y)) < q.w)) {
-                    float invW = 1.0f / q.w;
-                    float3 ndc = q.xyz * invW;
-                    float2 uv = rect.xy + fast::clamp(float2(0.5f) + ndc.xy * 0.5f, float2(0.004f), float2(0.996f)) * rect.zw;
-                    half vis = half(winterDepth.sample_compare(winterDepthSmplr, uv, ndc.z * 0.5f + 0.4998f));
-                    lit = mix(vis, 1.0h, smoothstep(0.84h, 1.0h, half(fast::max(abs(ndc.x), abs(ndc.y)))));
-                }
-                integral += float(((lit * falloff) * phase) * (0.4h + 0.87h * cone));
-            }
-            float airTime = U.misc.x;
-            float density = (1.0f + 0.115f * sin(dot(p, float3(0.71f, 0.91f, 0.31f)) - 0.55f * airTime))
-                          + 0.07f * sin(dot(p, float3(-1.30f, 1.08f, 0.63f)) - 0.33f * airTime);
-            half3 tint = (U.lamp.w > 1.5f)
-                ? streetHue(U.lamp.w) * 1.34h
-                : mix(half3(0.86h, 0.917h, 1.0h), half3(1.54h, 0.67h, 0.193h), half(U.lamp.w));
-            return float4(float3(tint) * (((((0.155f * density) * integral) * spanAng) / (b * 6.0f)) * U.cachedRay.w), 0.0f);
+            return float4(lamp_air(fast::normalize(in.ray), len, U, winterDepth, winterDepthSmplr), 0.0f);
         }
         """
         return try! gpu.device.makeLibrary(source: src, options: nil)
     }()
 
-    private lazy var baseFogPipe3D: MTLRenderPipelineState = {
+    private lazy var baseFogPipe3D = makeBaseFog(nearLamp: false)
+    private lazy var baseFogLampPipe3D = makeBaseFog(nearLamp: true)
+    private func makeBaseFog(nearLamp: Bool) -> MTLRenderPipelineState {
+        var on = nearLamp; let k = MTLFunctionConstantValues(); k.setConstantValue(&on, type: .bool, index: 0)
         let d = MTLRenderPipelineDescriptor()
         d.vertexFunction = fogLib3D.makeFunction(name: "base_fog_vs3")
-        d.fragmentFunction = fogLib3D.makeFunction(name: "base_fog_fs3")
+        d.fragmentFunction = try! fogLib3D.makeFunction(name: "base_fog_fs3", constantValues: k)
         d.colorAttachments[0].pixelFormat = FrameRenderer.hdr
         d.colorAttachments[1].pixelFormat = .r32Float
         d.colorAttachments[1].writeMask = []
         d.depthAttachmentPixelFormat = .depth32Float
         return try! gpu.device.makeRenderPipelineState(descriptor: d)
-    }()
+    }
     private lazy var lampSpherePipe: MTLRenderPipelineState = {
         let d = MTLRenderPipelineDescriptor()
         d.vertexFunction = fogLib3D.makeFunction(name: "lamp_sphere_vs")
@@ -950,18 +1021,20 @@ final class WorldRenderer {
             wordCenter: SIMD4<Float>(Float(wc.x), Float(wc.y), Float(wc.z), Float(wc.w)),
             wordAxis: SIMD4<Float>(Float(wa.x), Float(wa.y), Float(wa.z), Float(wa.w))
         )
-        p.enc.setRenderPipelineState(baseFogPipe3D)
-        p.enc.setDepthStencilState(gpu.depthState(test: false, write: false))
-        p.enc.setCullMode(.none)
-        p.enc.setVertexBytes(&bu, length: MemoryLayout<BaseFogU>.size, index: 0)
-        p.enc.setFragmentBytes(&bu, length: MemoryLayout<BaseFogU>.size, index: 0)
-        p.enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
-        gpu.draws += 1
-
         let lamps = L["lamps"]!, rays = L["cachedRay"]!, clips = L["lampClips"]!, tilesU = L["lampTiles"]!
         let airTime = Float(L["airTime"]!.x)
         let fr = Frustum(p.camera.viewProjection)
-        var boundTex = false
+        var boundTex = false, baseDone = false
+        func drawBase(_ pipe: MTLRenderPipelineState) {
+            baseDone = true
+            p.enc.setRenderPipelineState(pipe)
+            p.enc.setDepthStencilState(gpu.depthState(test: false, write: false))
+            p.enc.setCullMode(.none)
+            p.enc.setVertexBytes(&bu, length: MemoryLayout<BaseFogU>.size, index: 0)
+            p.enc.setFragmentBytes(&bu, length: MemoryLayout<BaseFogU>.size, index: 0)
+            p.enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            gpu.draws += 1
+        }
         for i in 0..<6 {
             let ray = rays.d4(i)
             if ray.w <= 0 { continue }
@@ -987,6 +1060,10 @@ final class WorldRenderer {
             )
             p.enc.setVertexBytes(&lu, length: MemoryLayout<LampFog3DU>.size, index: 1)
             p.enc.setFragmentBytes(&lu, length: MemoryLayout<LampFog3DU>.size, index: 1)
+            if !baseDone {
+                drawBase(dist <= 13.9 ? baseFogLampPipe3D : baseFogPipe3D)
+                if dist <= 13.9 { continue }
+            }
             if dist <= 13.9 {
                 p.enc.setRenderPipelineState(lampFullPipe)
                 p.enc.setDepthStencilState(gpu.depthState(test: false, write: false))
@@ -1002,6 +1079,7 @@ final class WorldRenderer {
             }
             gpu.draws += 1
         }
+        if !baseDone { drawBase(baseFogPipe3D) }
         p.resetState()
     }
 
