@@ -34,7 +34,7 @@ final class Game: ObservableObject {
     @Published private(set) var route = GameMode.rally
     @Published private(set) var end = (tag: "", total: "", text: "")
     @Published private(set) var showStatus = 0   // refreshes the picture size line
-    let hud = HUDModel(), book = DriverBook(), controls = Controls(), resolution = Resolution(), haptics = HapticsManager(), movie = Movie()
+    let hud = HUDModel(), book = DriverBook(), controls = Controls(), resolution = Resolution(), haptics = HapticsManager(enabled: Game.pref("haptics", true)), movie = Movie()
     private(set) var audio: AudioHost!, radio: RadioDeck!, guide: SprintGuide?
 
     // settings
@@ -51,6 +51,7 @@ final class Game: ObservableObject {
     @Published var motor = Game.pref("engineLevel", 0.0) { didSet { keep("engineLevel", motor) } }
     @Published var exhaust = Game.pref("exhaust", 78.0) { didSet { keep("exhaust", exhaust) } }
     @Published var muted = Game.pref("mute", false) { didSet { keep("mute", muted); mix() } }
+    @Published var hapticsOn = Game.pref("haptics", true) { didSet { keep("haptics", hapticsOn); haptics.setEnabled(hapticsOn) } }
     @Published var seat = DriverCamera() { didSet { keep("seat", [seat.lean, seat.shake, seat.focal, seat.x, seat.y, seat.forward, seat.pitch]); applySeat() } }
     @Published var lens = SpeedLens() { didSet { keep("lens", [lens.enabled ? 1 : 0, lens.start, lens.end, lens.wide]); applySeat() } }
     @Published var lensPreview: Double? { didSet { applySeat() } }
@@ -66,7 +67,7 @@ final class Game: ObservableObject {
     private var returnMode = Mode.ready
     // run
     private var started = false, practice = false, previousBest: Double?, highWater = 0.0, savedAt = 0.0, online: OnlineBoard.Run?, soundReset = true, entering = false
-    private var drag: (x: Double, y: Double, yaw: Double, pitch: Double)?, lastHit = 0.0, lastGear = 1, toastTask: DispatchWorkItem?, hintTask: DispatchWorkItem?, inviteTask: DispatchWorkItem?
+    private var drag: (x: Double, y: Double, yaw: Double, pitch: Double)?, sense = HapticSense(), toastTask: DispatchWorkItem?, hintTask: DispatchWorkItem?, inviteTask: DispatchWorkItem?
     var debugThrottle: Double?
 
     init() {
@@ -122,11 +123,12 @@ final class Game: ObservableObject {
         metrics.split()
         mode = m; carry = 0; if m != .run { controls.release(); drag = nil; hideHints() }
         if m == .run { sheet = .main; lensPreview = nil; resolution.restart() }
+        if m != .run && m != .crash { haptics.silence() }
         mix(); dirty = true
     }
     func choose(_ m: GameMode) {
         guard mode == .ready, page == .menu, movie.panel == .closed, let a = assets else { return }
-        haptics.tapLight()
+        haptics.tap()
         if m == route, let d = drive { d.reset(); go(); return }
         mode = .loading; progress = 0.95
         gpu?.queue.makeCommandBuffer().map { $0.commit(); $0.waitUntilCompleted() }
@@ -147,7 +149,7 @@ final class Game: ObservableObject {
     private func newRun() {
         guard let d = drive else { return }
         movie.newRun(); d.reset(metres: 0); d.frame.userYaw = 0; d.frame.lookUp = 0; d.frame.userRoll = 0
-        started = false; practice = false; highWater = 0; savedAt = 0; online = nil; soundReset = true; impact = false; fade = 1; lastHit = 0; lastGear = 1
+        started = false; practice = false; highWater = 0; savedAt = 0; online = nil; soundReset = true; impact = false; fade = 1; haptics.prepare()
         loadBest(); hud.splits.reset(route == .sprint ? book.splits(assist: assist) : nil); mirrorAt = 0; audio.stopEntry()
     }
     private func loadBest() { previousBest = book.best(route, assist: assist) }
@@ -187,7 +189,7 @@ final class Game: ObservableObject {
         let t = DispatchWorkItem { [weak self] in self?.hintOn = false }; hintTask = t; DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: t)
     }
     private func hideHints() { hintTask?.cancel(); inviteTask?.cancel(); hintOn = false; invite = nil }
-    func wipe() { if let d = drive, mode == .run { if d.frame.glass.wipe(d.car.t) { movie.wipe(); haptics.tapLight() } } }
+    func wipe() { if let d = drive, mode == .run { if d.frame.glass.wipe(d.car.t) { movie.wipe(); haptics.tap() } } }
     func languageChanged() { objectWillChange.send(); if mode == .run || mode == .pause { refresh() } }
     func resolutionChanged() { objectWillChange.send(); dirty = true }
 
@@ -242,9 +244,8 @@ final class Game: ObservableObject {
         if d.tick(input) { mirrorAt = 0; impact = false }
         if route == .sprint { online?.checkpoint(c.distance, c.t, input); if !c.crashing { hud.splits.cross(c.distance, c.t) } }
         highWater = max(highWater, c.distance); saveDistance(force: false)
-        if c.crashing && !struck { impact = true; saveDistance(force: true); haptics.impactHeavy(); hideHints() }
-        if let e = c.impactSounds.last, e.t > lastHit { lastHit = e.t; if !e.fatal { haptics.impact(intensity: Float(max(0.25, min(1, e.level)))) } }
-        if c.gear != lastGear { lastGear = c.gear; if c.gear > 0 && c.speed > 2 { haptics.tapShift() } }
+        if c.crashing && !struck { impact = true; saveDistance(force: true); hideHints() }
+        sense.step(c, wiperAge: c.t - f.glass.start, Drive.step)
         if route == .sprint && c.distance >= 2500 && !c.crashing { finish(); return }
         if mode == .run && c.crashed && !c.recoverableHit && c.crashAge >= 1.08 { crash() }
     }
@@ -260,7 +261,7 @@ final class Game: ObservableObject {
         parts.append(c.maxSlide > 1 ? tr("Занос {0}", Lang.unit(String(format: "%.1f", c.maxSlide), "м")) : tr("Без длинного заноса"))
         if c.bestAngle > 0.1 { parts.append(tr("Угол до {0}°", String(Int((c.bestAngle * 180 / .pi).rounded())))) }
         end = (tr(practice ? "Тренировка завершена" : record ? "Лучшее время" : "Финиш") + "  /  " + Lang.unit("2.5", "км"), clock(t), parts.joined(separator: "   ·   "))
-        haptics.notifySuccess(); set(.done)
+        set(.done); haptics.success()
     }
     private func crash() {
         guard let c = drive?.car else { return }
@@ -303,6 +304,14 @@ final class Game: ObservableObject {
         audio.post(s, level: muted ? 0 : volume / 100)
     }
 
+    // MARK: touch
+    private func feel(_ c: CarState) {
+        guard mode == .run || mode == .crash else { return }
+        haptics.feed(HapticFrame(active: mode == .run && !atGrid && !c.crashing, speed: c.speed, rpm: c.rpm, gear: c.gear,
+                                 rough: sense.rough, slip: sense.slip, snow: sense.snow, load: sense.load, brake: sense.brake, hand: sense.hand,
+                                 hits: sense.hits, hit: sense.hit.rawValue, hitLevel: sense.hitLevel, strokes: sense.strokes))
+    }
+
     // MARK: frame
     @objc private func tick(_ l: CADisplayLink) {
         tickStarted = CACurrentMediaTime()
@@ -332,6 +341,7 @@ final class Game: ObservableObject {
                 carry += dt
                 while carry >= Drive.step { carry -= Drive.step; step(input); if mode != .run && mode != .crash { carry = 0; break } }
             }
+            feel(d.car)
             if mode == .crash && now - crashDrawn < 1 / 30.0 - 0.002 { return }
             crashDrawn = now
             let s = d.sample(carry / Drive.step); draw(s.now, s.prior, now)

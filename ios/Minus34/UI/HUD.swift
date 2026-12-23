@@ -59,7 +59,7 @@ struct HUDView: View {
             VStack(alignment: .leading, spacing: 10) {
                 speedo(h).hudShadow().allowsHitTesting(false)
                 switch game.steering {
-                case .slider: SteeringSliderControl { c.digitalSteer = false; c.steer = $0 }.frame(width: 236, height: 68)
+                case .slider: SteeringSliderControl { c.digitalSteer = false; c.steer = $0; game.haptics.steer($0) }.frame(width: 236, height: 68)
                 case .buttons:
                     HStack(spacing: 12) {
                         MultiTouchHoldButton(iconName: "chevron.left", label: "") { on in c.digitalSteer = true; c.steer = on ? -1 : (c.steer < 0 ? 0 : c.steer) }.frame(width: 96, height: 68)
@@ -71,7 +71,7 @@ struct HUDView: View {
                 }
             }.at(p.l, 0, 300, p.h - p.b, .bottomLeading)
             HStack(alignment: .bottom, spacing: 10) {
-                MultiTouchHoldButton(iconName: "parkingsign.circle", label: tr("Ручник")) { c.handbrake = $0 ? 1 : 0 }.frame(width: 74, height: 68)
+                MultiTouchHoldButton(iconName: "parkingsign.circle", label: tr("Ручник")) { c.handbrake = $0 ? 1 : 0; game.haptics.handbrake($0) }.frame(width: 74, height: 68)
                 MultiTouchHoldButton(iconName: "chevron.down", label: tr("Тормоз")) { c.brake = $0 ? 1 : 0 }.frame(width: 74, height: 68)
                 ThrottleSliderControl { c.throttle = $0 }.frame(width: 72, height: 176)
             }.at(p.w - p.r - 260, 0, 260, p.h - p.b, .bottomTrailing)

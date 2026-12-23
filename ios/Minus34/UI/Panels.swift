@@ -47,7 +47,8 @@ struct PauseView: View {
             row(2, Art.bars, "Звук", .ink) { game.openAudio() }
             row(3, Art.note, "Pioneer", .ink) { game.radioOpen = true }
             row(4, Art.camera, "Посадка и объектив", .ink) { game.openSeat() }
-            Button { game.showHUD.toggle() } label: { HStack(spacing: 8) { Toggle34(on: game.showHUD, w: 20, h: 12); Text(tr("Интерфейс")).css(13, 450, Color(0xcfd3da)) }.frame(height: 42) }.buttonStyle(Press()).at(398, 248, 200, 42)
+            Button { game.showHUD.toggle() } label: { HStack(spacing: 8) { Toggle34(on: game.showHUD, w: 20, h: 12); Text(tr("Интерфейс")).css(13, 450, Color(0xcfd3da)) }.frame(height: 42) }.buttonStyle(Press()).at(398, 248, 160, 42)
+            Button { game.hapticsOn.toggle() } label: { HStack(spacing: 8) { Toggle34(on: game.hapticsOn, w: 20, h: 12); Text(tr("Вибрация")).lineLimit(1).css(13, 450, Color(0xcfd3da)) }.frame(height: 42) }.buttonStyle(Press()).accessibilityValue(tr(game.hapticsOn ? "Вкл." : "Выкл.")).at(566, 248, 155, 42)
             if game.fromTitle { PanelButton(text: tr("Назад"), primary: true) { game.resume() }.at(19, 296, 702, 42) } else if game.fromFinish {
                 PanelButton(text: tr("Назад"), primary: true) { game.resume() }.at(19, 296, 480, 42); PanelButton(text: tr("Меню")) { game.restart(toGrid: false) }.at(512, 296, 209, 42)
             } else {
