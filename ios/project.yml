@@ -1,0 +1,29 @@
+name: Minus34
+options:
+  bundleIdPrefix: com.minus34
+  deploymentTarget:
+    iOS: "16.0"
+settings:
+  base:
+    PRODUCT_NAME: "Minus34"
+    PRODUCT_BUNDLE_IDENTIFIER: "com.minus34.ios"
+    MARKETING_VERSION: "1.2.7"
+    CURRENT_PROJECT_VERSION: "10"
+    INFOPLIST_FILE: "Minus34/Info.plist"
+    GENERATE_INFOPLIST_FILE: NO
+    CODE_SIGNING_ALLOWED: NO
+    CODE_SIGNING_REQUIRED: NO
+    ENABLE_DEBUG_DYLIB: NO
+    ENABLE_BITCODE: NO
+    SWIFT_VERSION: "5.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    ASSETCATALOG_COMPILER_APPICON_NAME: "AppIcon"
+targets:
+  Minus34:
+    type: application
+    platform: iOS
+    sources:
+      - path: Minus34
+    settings:
+      base:
+        INFOPLIST_KEY_CFBundleDisplayName: "−34°"
