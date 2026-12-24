@@ -40,7 +40,10 @@ struct RadioView: View {
                 HStack(spacing: 12) { Range(value: Binding(get: { deck.duration > 0 ? deck.position / deck.duration : 0 }, set: { deck.seek($0) }), lo: 0, hi: 1, step: 0.001, label: Lang.radio("seek"), accent: deck.duration > 0 ? hot : Color(0x4a4d50), thumb: 15, track: 7, enabled: deck.duration > 0).frame(height: 33); Text(time(deck.position) + " / " + time(deck.duration)).font(.system(size: 12, design: .monospaced)).foregroundColor(Color(0xd6d9dc)) }
             }.padding(.horizontal, 16).padding(.vertical, 10).background(RoundedRectangle(cornerRadius: 9).fill(LinearGradient(colors: [Color(0x080b0d), Color(0x0d1316)], startPoint: .top, endPoint: .bottom)).overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(.white.opacity(0.09))))
             HStack(spacing: 6) {
-                key("M7 5H5v14h2zM19 5 8 12l11 7z", 42, "prev", false) { deck.step(-1) }; key(deck.playing ? "M6 4h4v16H6zM14 4h4v16h-4z" : "M6 3l15 9-15 9z", 48, deck.playing ? "pause" : "play", true) { deck.current == nil ? (pick = true) : deck.toggle() }; key("M17 5h2v14h-2zM5 5l11 7-11 7z", 42, "next", false) { deck.step(1) }
+                key("M7 5H5v14h2zM19 5 8 12l11 7z", 42, "prev", false) { deck.step(-1) }; key(deck.playing ? "M6 4h4v16H6zM14 4h4v16h-4z" : "M6 3l15 9-15 9z", 48, deck.playing ? "pause" : "play", true) { deck.current == nil ? (pick = true) : deck.toggle() }; key("M17 5h2v14h-2zM5 5l11 7-11 7z", 42, "next", false) {
+                    var autoHandled = false
+                    if !autoHandled { deck.step(1) }
+                }
                 Spacer(); Text(Lang.radio("volume")).css(13, 400, Color(0xd6d9dc)); Range(value: $deck.gain, lo: 0, hi: 100, step: 1, home: 45, label: Lang.radio("volume"), accent: hot, thumb: 15, track: 7).frame(width: 80, height: 28); Text("\(Int(deck.gain))%").css(13, 400, Color(0xd6d9dc), digits: true).frame(width: 40, alignment: .trailing).padding(.trailing, 10)
             }.environment(\.layoutDirection, .leftToRight).padding(.top, -3).padding(.bottom, 5)
             if deck.muted || deck.master == 0 { Text(Lang.radio("mute")).css(13, 400, Color(0xffad85)) }

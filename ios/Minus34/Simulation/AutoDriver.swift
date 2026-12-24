@@ -1,10 +1,95 @@
 import Foundation
 
-/// Drives the car for someone who only wants to watch: reads the road ahead and works the same pedals and wheel a player has.
+/// The line a rally driver would take: the flattest path that fits between the banks, rolled out ahead of the car, with the speed each metre allows.
+private struct RacingLine {
+    static let step = 4.0, count = 60, behind = 3
+    private var first = Int.min
+    var ready: Bool { first != Int.min }
+    /// path x, limits left and right of the road centre, and the resulting curvature (right positive) and speed
+    private var road = [Double](repeating: 0, count: count), off = [Double](repeating: 0, count: count), room = [Double](repeating: 0, count: count)
+    private(set) var bend = [Double](repeating: 0, count: count), pace = [Double](repeating: 0, count: count)
+
+    static func chance(_ i: Int, _ salt: Int) -> Double { Forest.treeSample(Int32(truncatingIfNeeded: i &* 1_640_531 &+ salt &* 73_856_093)) }
+
+    mutating func plan(_ c: CarState, _ r: RoadSystem, grip: Double, braking: Double, top: Double) {
+        let n = Self.count, h = Self.step, start = Int(floor(c.s / h)) - Self.behind
+        if first == Int.min || start < first || start - first > 12 {
+            first = start
+            for i in 0..<n { fill(i, r); off[i] = clampD(c.x - r.roadX(c.s), -room[i], room[i]) * max(0, 1 - Double(i) / 12) }
+        } else if start > first {
+            let k = start - first
+            first = start
+            road.removeFirst(k); off.removeFirst(k); room.removeFirst(k)
+            for i in (n - k)..<n { road.append(0); room.append(0); off.append(0.9 * off[i - 1]); fill(i, r) }
+        }
+        // the first few metres give in towards where the car really is and is going, so a wide moment is driven out of instead of fought
+        let fixed = Self.behind + 3, going = c.body + c.beta
+        if c.speed > 3 && cos(going) > 0.4 {
+            for i in 0..<fixed { off[i] += 0.02 * (c.x + tan(going) * (Double(first + i) * h - c.s) - road[i] - off[i]) }
+        }
+        // minimum bending energy between the banks: a few Newton steps on a five-band system, leaning on the limits where the line touches them
+        let m = n - 2
+        for _ in 0..<5 {
+            var d0 = [Double](repeating: 0, count: n), d1 = d0, d2 = d0, y = d0
+            for i in fixed..<m {
+                let q = road[i - 2] - 4 * road[i - 1] + 6 * road[i] - 4 * road[i + 1] + road[i + 2]
+                var diag = 6.0002, rhs = -q
+                if off[i] > room[i] { diag += 1; rhs += 1 * room[i] } else if off[i] < -room[i] { diag += 1; rhs -= 1 * room[i] }
+                if i - 2 < fixed { rhs -= off[i - 2] }; if i - 1 < fixed { rhs += 4 * off[i - 1] }
+                if i + 1 >= m { rhs += 4 * off[i + 1] }; if i + 2 >= m { rhs -= off[i + 2] }
+                // LDL' factorisation as the rows come in
+                let l2 = i - 2 >= fixed ? 1 / d0[i - 2] : 0
+                let l1 = i - 1 >= fixed ? (-4 - (i - 2 >= fixed ? l2 * d1[i - 2] * d0[i - 2] : 0)) / d0[i - 1] : 0
+                d0[i] = diag - (i - 1 >= fixed ? l1 * l1 * d0[i - 1] : 0) - (i - 2 >= fixed ? l2 * l2 * d0[i - 2] : 0)
+                if i - 1 >= fixed { d1[i - 1] = l1 }; if i - 2 >= fixed { d2[i - 2] = l2 }
+                y[i] = rhs - (i - 1 >= fixed ? l1 * y[i - 1] : 0) - (i - 2 >= fixed ? l2 * y[i - 2] : 0)
+            }
+            for i in stride(from: m - 1, through: fixed, by: -1) {
+                off[i] = y[i] / d0[i] - (i + 1 < m ? d1[i] * off[i + 1] : 0) - (i + 2 < m ? d2[i] * off[i + 2] : 0)
+            }
+        }
+        for i in 1..<(n - 1) {
+            let a = road[i - 1] + off[i - 1], b = road[i] + off[i], d = road[i + 1] + off[i + 1], p = (d - a) / (2 * h)
+            bend[i] = (a - 2 * b + d) / (h * h) / pow(1 + p * p, 1.5)
+        }
+        bend[0] = bend[1]; bend[n - 1] = 0
+        pace[n - 1] = 25
+        for i in stride(from: n - 2, through: 0, by: -1) {
+            let k = max(abs(bend[i]), 0.5 * (abs(bend[max(0, i - 1)]) + abs(bend[i + 1])))
+            pace[i] = min(top, sqrt(grip / max(1e-4, k)), sqrt(pace[i + 1] * pace[i + 1] + 2 * braking * h * 1.04))
+        }
+    }
+    private mutating func fill(_ i: Int, _ r: RoadSystem) {
+        let k = first + i, s = Double(k) * Self.step
+        road[i] = r.roadX(max(0, s)) + min(0, s) * r.roadSlope(0)
+        // nobody clips every apex the same way
+        let block = Int(floor(Double(k) / 14)), t = Double(k) / 14 - Double(block)
+        room[i] = AutoDriver.width * mixD(mixD(0.66, 1, Self.chance(block, 1)), mixD(0.66, 1, Self.chance(block + 1, 1)), smoothEdge(0, 1, t))
+    }
+    private func at(_ s: Double) -> (Int, Double) {
+        let q = clampD(s / Self.step - Double(first), 1, Double(Self.count) - 2.001), i = Int(q)
+        return (i, q - Double(i))
+    }
+    func bend(_ s: Double) -> Double { let (i, t) = at(s); return mixD(bend[i], bend[i + 1], t) }
+    func pace(_ s: Double) -> Double { let (i, t) = at(s); return mixD(pace[i], pace[i + 1], t) }
+    /// where the path is and which way it points
+    func pose(_ s: Double) -> (x: Double, heading: Double) {
+        let (i, t) = at(s)
+        func x(_ j: Int) -> Double { road[j] + off[j] }
+        let p0 = (x(i + 1) - x(i - 1)) / 2, p1 = (x(i + 2) - x(i)) / 2, a = x(i), b = x(i + 1), t2 = t * t, t3 = t2 * t
+        return ((2 * t3 - 3 * t2 + 1) * a + (t3 - 2 * t2 + t) * p0 + (3 * t2 - 2 * t3) * b + (t3 - t2) * p1, atan(mixD(p0, p1, t) / Self.step))
+    }
+}
+
+/// Drives the car for someone who only wants to watch, the way a winter rally driver would: late on the brakes, sideways through the bends,
+/// always busy at the wheel. Reads the road ahead and works the same pedals, handbrake and wheel a player has.
 /// Call `drive` once per simulation step. It never moves the car itself.
 struct AutoDriver {
-    /// lateral and braking comfort in m/s², cruise in m/s
-    static let corner = 2.75, easing = 1.15, cruise = 86 / 3.6
+    /// careful mode, used to get back on the road: lateral and braking comfort in m/s², cruise in m/s
+    static let corner = 2.75, easing = 1.15, cruise = 60 / 3.6
+    /// attack mode: cornering and braking in m/s², top speed in m/s, how far from the middle the line may go in m
+    static let grip = 5.6, braking = 3.0, top = 142 / 3.6, width = 0.8
+    private enum Entry { case flick, hand, lift, power }
     private enum Phase { case road, reverse, away }
 
     private(set) var steer = 0.0, gas = 0.0, brake = 0.0
@@ -13,6 +98,11 @@ struct AutoDriver {
     private(set) var recoveries = 0
     private var phase = Phase.road, clock = 0.0, stuck = 0.0, from = (s: 0.0, x: 0.0), attempts = 0, clearFrom = 0.0
     private var limit = 0.0, aim = 0.0, scan = 0, ahead = 0.0
+    private var line = RacingLine(), attacking = false
+    /// the slide being asked for (right positive, like the car's own beta), and how this bend is being taken
+    private(set) var angle = 0.0
+    private var loose = 0.0, held = 9.0, dab = -9.0
+    private var side = 0.0, entry = Entry.lift, big = 0.0, since = 9.0, pulled = 0.0
 
     /// wedged for good (about a minute and a half of trying): time for a fresh run
     var trapped: Bool { attempts > 12 }
@@ -51,7 +141,7 @@ struct AutoDriver {
         }
         let v = c.speed, road = Self.heading(r, c.s), course = Self.wrap(c.body - road)
         let off = (c.x - r.roadX(c.s)) * cos(road)
-        if scan == 0 { limit = pace(c, r); ahead = Self.bend(r, c.s + max(8, 1.1 * v)) }
+        if scan == 0 && !attacking { limit = pace(c, r); ahead = Self.bend(r, c.s + max(8, 1.1 * v)) }
         scan = (scan + 1) % 6
         clock += h
 
@@ -70,6 +160,14 @@ struct AutoDriver {
             if moved > want || clock > 5.5 { phase = .away; clock = 0 }
         }
         if phase == .reverse { return backUp(c, course, off, h) }
+
+        // flat out while the car is on the road and pointing roughly along it, careful otherwise
+        let lostIt = abs(off) > 3.9 || abs(course) > 1.25 || c.gear < 0
+        if attacking ? (lostIt || v < 4.5) : (phase == .road && !lostIt && v > 6 && abs(off) < 3.4 && abs(course) < 0.7) {
+            attacking.toggle(); side = 0; loose = 0; angle = c.beta; line = RacingLine(); scan = 0
+            if !attacking { limit = pace(c, r) }
+        }
+        if attacking { return attack(c, r, h) }
 
         // wheel: road curvature a moment ahead, plus a critically damped pull back to the line
         // the hands and the front tyres need a moment, so judge heading and offset where the car will be by then
@@ -109,6 +207,130 @@ struct AutoDriver {
         // rolling backwards or still in reverse: the gas pedal brakes, then selects first
         if c.gear < 0 { return CarInput(throttle: 0.8, steer: steer, assist: true) }
         return CarInput(throttle: gas, brake: brake, steer: steer, assist: true)
+    }
+
+    // MARK: attack
+
+    /// smooth random hand movement, -1...1
+    private static func noise(_ t: Double, _ salt: Int) -> Double {
+        let i = Int(floor(t)), f = t - floor(t)
+        return 2 * mixD(RacingLine.chance(i, salt), RacingLine.chance(i + 1, salt), f * f * (3 - 2 * f)) - 1
+    }
+
+    /// Front wheel angle the car's steering settles at for a wheel position, mirroring CarState.step.
+    private static func rack(_ c: CarState, _ raw: Double) -> Double {
+        let b = abs(c.beta), v = c.speed, sgn = c.beta >= 0 ? 1.0 : -1.0, into = raw * sgn
+        let catching = smoothEdge(0, 0.7, c.catchTime) * (1 - smoothEdge(0.04, 0.65, c.hand)) * smoothEdge(0.136, 0.48, b) * smoothEdge(3, 10, v)
+        let severe = smoothEdge(0.26, 0.55, b) * smoothEdge(1.4, 4.2, v) * (1 - smoothEdge(0.04, 0.64, c.hand))
+        let recovery = max(catching, severe * smoothEdge(0.035, 0.68, into)), fast = smoothEdge(15, 25, v) * smoothEdge(0.1, 0.3, b) * (1 - smoothEdge(0.12, 0.55, c.hand))
+        let unwind = clampD(b - (0.21 + 0.06 * fast) * sgn * c.yawRate, 0.085, 0.555), held = c.catchHold
+        let lock = mixD(mixD(0.066 + 0.497 / (1 + 0.012 * v * v), 0.555, recovery), unwind, held * smoothEdge(0, 0.6, into))
+        let manual = lock * raw * (0.64 + 0.36 * raw * raw) + c.correct * (1 - max(held, recovery) * smoothEdge(0, 0.82, abs(raw)))
+        let aligned = into > 0 ? max(severe, catching) * smoothEdge(0, 0.15, sgn * c.correct) : 0
+        let eased = mixD(manual, mixD(c.correct, sgn * mixD(0.555, unwind, held), pow(abs(raw), 4.5)), aligned)
+        let back = sgn * c.yawRate
+        let drift = c.driftSide == 0 ? 0 : (1 - smoothEdge(0.16, 0.54, c.driftPress)) * (1 - smoothEdge(0.405, 0.73, b)) * smoothEdge(0.052, 0.15, b)
+            * smoothEdge(0, 0.7, c.catchTime) * (1 - smoothEdge(0.16, 0.82, c.hand)) * smoothEdge(3.5, 8, v)
+        let trim = mixD(c.correct, sgn * min(0.52, 0.92 * b + 0.015), smoothEdge(0, 1, into)), rackTarget = mixD(eased, trim, smoothEdge(0.02, 0.52, into) * drift)
+        let settling = max(c.driftSide != 0 ? 1 : smoothEdge(0, 0.65, c.driftReturn), 0.48 * fast) * smoothEdge(0.06, 0.57, back) * smoothEdge(0.04, 0.74, into) * (1 - smoothEdge(0.27, 0.59, b))
+        let out = mixD(rackTarget, sgn * max(0.028, b - (0.14 + 0.07 * fast) * back), (0.81 + 0.1 * fast) * settling)
+        return clampD(out * (1 - 0.13 * fast * smoothEdge(0.36, 0.92, into) * (1 - smoothEdge(0.62, 1.05, b))), -0.555, 0.555)
+    }
+
+    /// Sideways on purpose: the steering holds the slide angle, the throttle decides how hard the tail pushes the car round the bend.
+    private mutating func attack(_ c: CarState, _ r: RoadSystem, _ h: Double) -> CarInput {
+        let v = max(4, c.speed), mass = CarState.driveMass, L = CarState.driveWB
+        if scan == 1 || !line.ready { line.plan(c, r, grip: Self.grip, braking: Self.braking, top: Self.top) }
+        since += h
+
+        // a new bend: decide how to throw the car into it
+        let next = line.bend(c.s + 1.1 * v), load = abs(next) * v * v, way = next >= 0 ? 1.0 : -1.0
+        if load > 1.7 && way != side {
+            let pick = RacingLine.chance(Int(c.s / 3), 5), size = RacingLine.chance(Int(c.s / 3), 6)
+            side = way; since = 0; pulled = 0; big = mixD(0.3, 0.48, size)
+            entry = pick < (v < 24 ? 0.65 : 0.4) ? .hand : pick > 0.82 && abs(c.beta) < 0.1 ? .flick : pick < 0.68 ? .lift : .power
+        }
+
+        // path: how hard the car has to turn right now
+        let p = line.pose(c.s), miss = (c.x - p.x) * cos(p.heading), drift = Self.wrap(c.body + c.beta - p.heading)
+        let want = line.bend(c.s + 0.12 * v) * v * v
+        let turn = clampD(want - 1.5 * clampD(miss, -1.5, 1.5) - 2.6 * v * sin(clampD(drift, -0.5, 0.5)), -5.4, 5.4)
+
+        // slide angle: what the tail needs for grip, or a proper drift when the bend is worth it
+        let need = abs(turn) / 5.5, calm = L * 0.511 * turn / (v * v) - (turn >= 0 ? 1 : -1) * atanh(min(0.93, need)) / 15.5
+        let soon = line.bend(c.s + 0.35 * v) * v * v, into = soon >= 0 ? 1.0 : -1.0, coming = abs(soon)
+        // Sideways tyres always pull about 5.4 m/s² into the bend, also while the slide is being gathered up again. So count the turning still
+        // to be done over the next moment against what letting go now would already deliver, and let go in time.
+        let left = into * (v * Self.wrap(line.pose(c.s + 0.8 * v).heading - c.body - c.beta) - 0.8 * miss)
+        let gather = 5 * (0.2 + abs(c.beta) / mixD(1.3, 0.8, smoothEdge(25, 34, v)))
+        held += h
+        if loose == 0 {
+            if coming > 2.4 && left > 2 && v > 11 && held > 0.25 { loose = into; held = 0 }
+        } else if into != loose || coming < 1.2 || left < gather || v < 9 { loose = 0; held = 0 }
+        var goal = calm
+        if loose != 0 {
+            // how far sideways: less when flat out or when the bend asks for everything the tyres have, and never quite the same
+            var size = big * (1 - 0.25 * smoothEdge(25, 36, v))
+            size *= mixD(0.7, 1, smoothEdge(2, 4.5, coming)) * (1 - 0.5 * smoothEdge(4.6, 7, abs(want)))
+            size *= 1 + 0.16 * Self.noise(c.t * 0.9, 11)
+            goal = -loose * max(0.2, size)
+        } else if entry == .flick && since < 0.38 && coming < 2 { goal = side * 0.1 }
+        let before = angle
+        angle = Self.slew(angle, goal, up: 2, down: 2, h)
+
+        // wheel: yaw the car towards that angle, through the front tyres
+        // (gripping, the bend itself sets the pace of the turn; sliding, only what the tyres really deliver counts)
+        let sliding = smoothEdge(0.08, 0.25, abs(c.beta))
+        let ay = c.ax * cos(c.beta) - c.az * sin(c.beta), rate = mixD(turn, ay, 0.8 * sliding) / v + 3.5 * clampD(c.beta - angle, -0.35, 0.35) - 0.7 * (angle - before) / h
+        let rear = c.wheels[2].fy + c.wheels[3].fy, load0 = (c.wheels[0].fz + c.wheels[1].fz) * 0.585
+        let moment = 2480 * 7.5 * (clampD(rate, -1.5, 1.5) - c.yawRate) + CarState.rearDist * rear + c.yawRate * (470 + 1700 * satD(abs(c.beta) * 2.5))
+        let push = clampD(moment / CarState.frontDist / max(1000, load0), -0.95, 0.95)
+        // hands: never still, sawing for grip and stabbing at the wheel in a slide
+        let fidget = 0.6 * Self.noise(c.t * 3.1, 21) + 0.4 * Self.noise(c.t * 6.7, 22), stab = pow(max(0, Self.noise(c.t * 2.3, 23)), 3) * (Self.noise(c.t * 1.1, 24) > 0 ? 1.0 : -1.0)
+        let hands = mixD(0.019, 0.072, sliding) * fidget + mixD(0.018, 0.105, sliding) * stab
+        let ask = atan2(c.v + c.yawRate * CarState.frontDist, max(3.7, c.u)) + atanh(push) / 14 + hands
+        var lo = -1.0, hi = 1.0
+        for _ in 0..<11 { let m = 0.5 * (lo + hi); if Self.rack(c, m) < ask { lo = m } else { hi = m } }
+        aim = 0.5 * (lo + hi)
+        steer = Self.slew(steer, aim, up: 9, down: 9, h)
+
+        // pedals
+        let wide = smoothEdge(0.8, 2, -miss * side), target = min(line.pace(c.s + 0.1 * v), line.pace(c.s + 0.4 * v) + 2) * (1 - 0.12 * wide)
+        let ratio = CarState.gearRatios[max(1, c.gear)], engine = min(5500, 228 * ratio * 2.8), drag = 2 * min(295, 14 * v)
+        let slowing = min(0, (pow(line.pace(c.s + 0.9 * v), 2) - pow(line.pace(c.s + 0.1 * v), 2)) / (1.6 * v))
+        let accel = clampD(1.3 * (target - v) + 0.8 * slowing * smoothEdge(3, 0, target - v), -4.6, 3.5)
+        let force = mass * accel + 210 + 0.448 * v * v + mass * 9.81 * sin(c.roadPitch) + mass * 0.9 * abs(ay * sin(c.beta))
+        let tail = (c.wheels[2].fz + c.wheels[3].fz) * 0.6, used = min(0.97, mass * abs(turn) * 0.489 / tail / 0.93)
+        let over = max(0, abs(c.beta) - max(abs(angle), 0.1))
+        var spare = tail * 0.92 * sqrt(1 - used * used) * (1 - smoothEdge(0.08, 0.3, over))
+        // feathering the slide instead of holding the pedal
+        spare *= 1 + sliding * (0.16 * Self.noise(c.t * 2.4, 31) + 0.1 * Self.noise(c.t * 5.3, 32))
+        // sideways, the pedal is for the tail: enough wheelspin that the car follows the bend instead of tucking into it
+        let carried = max(min(force, spare), mixD(min(force, spare), spare, sliding * smoothEdge(5, 1.5, v - target)))
+        var foot = clampD((carried + drag) / (engine + drag), 0, 1), stop = force < -drag && carried < 0 ? clampD(-(force + drag) / (mass * 7.7), 0, 0.62) : 0, pull = 0.0
+        let short = max(0, -side * angle) - max(0, -side * c.beta)   // slide still missing
+        if loose != 0 && held < 0.9 && short > 0.08 && stop < 0.05 {
+            // breaking the tail loose: on the handbrake, off the pedal and back on it, or simply with too much power
+            switch entry {
+            case .hand where pulled < 0.35 && held > 0.08: pull = 1; pulled += h; foot = 0
+            case .lift: foot = held < 0.16 ? 0 : 1
+            case .power, .flick: foot = 1
+            default: break
+            }
+        }
+        // tucking in too early: a dab of handbrake keeps the tail out and lets the car run wide again
+        dab = max(dab - h, -9)
+        if loose != 0 && dab < -0.7 && left - gather < 0.6 && abs(c.beta) > 0.12 && abs(c.beta) < 0.42 && v > 14 { dab = 0.2 }
+        if dab > 0 && loose != 0 { pull = 1; foot = 0 }
+        if abs(c.beta) > 0.16 { stop *= 0.7 }
+        gas = Self.slew(gas, foot, up: 5, down: 9, h)
+        brake = Self.slew(brake, stop, up: 5, down: 6, h)
+        if brake > 0.03 { gas = min(gas, 0.1) }
+
+        // eyes on the exit: turn the head from the nose of the car towards where the road goes
+        let look = line.pose(c.s + 1.15 * v), bearing = Self.wrap(atan2(look.x - c.x, 1.15 * v) - c.body)
+        glance = respondD(glance, clampD(-0.6 * bearing + 0.25 * c.beta, -0.26, 0.26) * smoothEdge(5, 14, v), 3.2, h)
+        return CarInput(throttle: gas, brake: brake, steer: steer, handbrake: pull, assist: true)
     }
 
     /// wheel travel for a share of the available lock (undoes the wheel's progressive response)
