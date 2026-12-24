@@ -209,6 +209,8 @@ final class GlassSim {
     let rubber = BladeWater(), snow: GlassSnow
     private var rng = GlassRandom(seed: 285193), airCarry = 0.0, sprayCarry = 0.0, dirty = 0.0, driving = 0.0
     private var grid = [Int32](repeating: -1, count: 180 * 63)
+    /// how much has landed in the driver's view since the last stroke; the interval wiper goes at 0.86
+    var buildup: Double { dirty }
     init() { snow = GlassSnow(rubber); reset() }
     func phase(_ t: Double) -> Double { let e = t - start; return e > 0 && e < Wiper.stroke ? pow(sin(.pi * e / Wiper.stroke), 1.5) : 0 }
     private func smooth(_ x: Double) -> Double { let x = sat(x); return x * x * (3 - 2 * x) }

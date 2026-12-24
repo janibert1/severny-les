@@ -21,6 +21,12 @@ struct PauseView: View {
         let r = game.resolution, (w, hh) = r.size
         return ZStack(alignment: .topLeading) {
             Text(tr(game.fromTitle || game.fromFinish ? "Настройки" : "Пауза")).css(25, 350, .paper, ls: -0.625).at(19, 8, 300, 40)
+            if !game.fromTitle && !game.fromFinish {
+                Button { game.toggleAutopilot() } label: {
+                    HStack(spacing: 9) { Toggle34(on: game.autopilot, w: 24, h: 14); Text(tr("Автопилот")).lineLimit(1).minimumScaleFactor(0.7).css(13, 450, .paper) }
+                        .frame(width: 158, height: 40).background(Glass(r: 7))
+                }.buttonStyle(Press()).accessibilityValue(tr(game.autopilot ? "Вкл." : "Выкл.")).at(335, 8, 158, 40)
+            }
             Button { game.sheet = .performance } label: {
                 Label("FPS", systemImage: "chart.xyaxis.line").css(13, 450, .paper)
                     .frame(width: 80, height: 40).background(Glass(r: 7))

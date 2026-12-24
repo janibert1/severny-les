@@ -69,6 +69,10 @@ final class Game: ObservableObject {
     private var started = false, practice = false, previousBest: Double?, highWater = 0.0, savedAt = 0.0, online: OnlineBoard.Run?, soundReset = true, entering = false
     private var drag: (x: Double, y: Double, yaw: Double, pitch: Double)?, sense = HapticSense(), toastTask: DispatchWorkItem?, hintTask: DispatchWorkItem?, inviteTask: DispatchWorkItem?
     var debugThrottle: Double?
+    // Auto Drive: `chrome` is whether the round buttons show while the driver only watches
+    @Published private(set) var autopilot = false
+    @Published private(set) var chrome = true
+    private var pilot = AutoDriver(), takeover = Takeover(), hudBefore = true, chromeTask: DispatchWorkItem?, encore: DispatchWorkItem?
 
     init() {
         if let a = Self.store.array(forKey: "m34.seat") as? [Double], a.count == 7 { seat = DriverCamera(lean: a[0], shake: a[1], focal: a[2], x: a[3], y: a[4], forward: a[5], pitch: a[6]) }
@@ -150,13 +154,14 @@ final class Game: ObservableObject {
         guard let d = drive else { return }
         movie.newRun(); d.reset(metres: 0); d.frame.userYaw = 0; d.frame.lookUp = 0; d.frame.userRoll = 0
         started = false; practice = false; highWater = 0; savedAt = 0; online = nil; soundReset = true; impact = false; fade = 1; haptics.prepare()
+        pilot = AutoDriver(); encore?.cancel(); if autopilot { unrank() }
         loadBest(); hud.splits.reset(route == .sprint ? book.splits(assist: assist) : nil); mirrorAt = 0; audio.stopEntry()
     }
     private func loadBest() { previousBest = book.best(route, assist: assist) }
     func restart(toGrid: Bool) {
         guard drive != nil, mode != .loading, movie.panel == .closed else { return }
         if movie.active { finishMovie(); return }
-        saveDistance(force: true); newRun()
+        saveDistance(force: true); if !toGrid { setAutopilot(false); toast = "" }; newRun()
         if toGrid { atGrid = true; set(.run); refresh(); showHint() } else { drive?.startTitle(); titleLast = 0; page = .menu; set(.ready); refreshTitleSeed() }
     }
     private func refreshTitleSeed() { fade = 1 }
@@ -184,7 +189,7 @@ final class Game: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.65, execute: t)
     }
     private func showHint() {
-        guard showHUD, mode == .run else { return }
+        guard showHUD, mode == .run, !autopilot else { return }
         hintOn = true; hint += 1; hintTask?.cancel()
         let t = DispatchWorkItem { [weak self] in self?.hintOn = false }; hintTask = t; DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: t)
     }
@@ -195,6 +200,7 @@ final class Game: ObservableObject {
 
     // MARK: looking around
     func look(_ dx: Double, _ dy: Double, _ w: Double, began: Bool) {
+        if began { showChrome() }
         guard let f = drive?.frame, let c = drive?.car, [.run, .seat].contains(mode), !c.crashing, c.wakeAge >= 0.62 else { drag = nil; return }
         if began || drag == nil { drag = (0, 0, f.userYaw, f.lookUp) }
         f.userYaw = max(-0.8, min(0.68, drag!.yaw + dx * 1.78 / w)); f.lookUp = max(-0.36, min(0.235, drag!.pitch - dy * 1.16 / (w * 9 / 16))); dirty = true
@@ -228,6 +234,39 @@ final class Game: ObservableObject {
     }
     func closeMovie() { if movie.busy { movie.cancel() } else { movie.panel = .closed; last = 0; dirty = true } }
 
+    // MARK: auto drive
+    /// May be switched at any moment of a run; from the grid it sets off at once, from the pause menu it carries on driving.
+    func toggleAutopilot() {
+        guard mode == .run || (mode == .pause && returnMode == .run) else { return }
+        haptics.tap()
+        setAutopilot(!autopilot)
+        if autopilot && mode == .pause { resume() }
+        refresh()
+    }
+    private func setAutopilot(_ on: Bool) {
+        guard on != autopilot else { return }
+        autopilot = on; pilot = AutoDriver(); takeover = Takeover(); controls.release()
+        if on {
+            hudBefore = showHUD; unrank(); haptics.silence(); hideHints(); showChrome()
+            UIApplication.shared.isIdleTimerDisabled = true
+        } else { encore?.cancel(); chromeTask?.cancel(); chrome = true; if hudBefore { showHUD = true } }
+        say(tr(on ? "Автопилот · без рекорда" : "Автопилот выключен"))
+    }
+    /// a run Auto Drive has touched never counts, whoever finishes it
+    private func unrank() { practice = true; online = nil }
+    /// with the HUD off the buttons leave the windscreen too; a touch brings them back
+    func showChrome() {
+        chromeTask?.cancel(); chrome = true
+        guard autopilot else { return }
+        let t = DispatchWorkItem { [weak self] in if let self, self.autopilot { self.chrome = false } }
+        chromeTask = t; DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: t)
+    }
+    /// nobody is holding the phone, so after a crash the drive starts over by itself
+    private func scheduleEncore() {
+        let t = DispatchWorkItem { [weak self] in if let self, self.autopilot, self.mode == .crash { self.restart(toGrid: true) } }
+        encore?.cancel(); encore = t; DispatchQueue.main.asyncAfter(deadline: .now() + 6, execute: t)
+    }
+
     // MARK: records
     private func saveDistance(force: Bool) {
         guard route == .rally, started, !practice else { return }
@@ -237,9 +276,14 @@ final class Game: ObservableObject {
     }
 
     // MARK: simulation
-    private func step(_ input: CarInput) {
+    private func step(_ manual: CarInput) {
         guard let d = drive else { return }
         let c = d.car, struck = c.crashing, f = d.frame
+        var input = manual
+        if autopilot && mode == .run {
+            input = pilot.drive(c, d.road, Drive.step)
+            if pilot.wantsWipe(f.glass, c.t), f.glass.wipe(c.t) { movie.wipe() }
+        }
         movie.add(input, yaw: f.userYaw, pitch: f.lookUp, roll: f.userRoll, view: .init(seat: seat, lens: lens, surface: surface, exhaust: exhaust, motor: motor, volume: muted ? 0 : volume), running: mode == .run, radio: radio.sounding)
         if d.tick(input) { mirrorAt = 0; impact = false }
         if route == .sprint { online?.checkpoint(c.distance, c.t, input); if !c.crashing { hud.splits.cross(c.distance, c.t) } }
@@ -247,6 +291,7 @@ final class Game: ObservableObject {
         if c.crashing && !struck { impact = true; saveDistance(force: true); hideHints() }
         sense.step(c, wiperAge: c.t - f.glass.start, Drive.step)
         if route == .sprint && c.distance >= 2500 && !c.crashing { finish(); return }
+        if autopilot && pilot.trapped { DispatchQueue.main.async { if self.autopilot && self.pilot.trapped && self.mode == .run { self.restart(toGrid: true) } } }
         if mode == .run && c.crashed && !c.recoverableHit && c.crashAge >= 1.08 { crash() }
     }
     private func finish() {
@@ -261,7 +306,7 @@ final class Game: ObservableObject {
         parts.append(c.maxSlide > 1 ? tr("Занос {0}", Lang.unit(String(format: "%.1f", c.maxSlide), "м")) : tr("Без длинного заноса"))
         if c.bestAngle > 0.1 { parts.append(tr("Угол до {0}°", String(Int((c.bestAngle * 180 / .pi).rounded())))) }
         end = (tr(practice ? "Тренировка завершена" : record ? "Лучшее время" : "Финиш") + "  /  " + Lang.unit("2.5", "км"), clock(t), parts.joined(separator: "   ·   "))
-        set(.done); haptics.success()
+        set(.done); if !autopilot { haptics.success() }
     }
     private func crash() {
         guard let c = drive?.car else { return }
@@ -270,6 +315,7 @@ final class Game: ObservableObject {
         let text = route == .rally ? (floor(highWater) > (previousBest ?? 0) && !practice ? tr("Новый рекорд") + " · " + Lang.distance(highWater) : tr("Пройдено {0}", Lang.distance(highWater))) + time
             : tr("Пройдено {0} из {1}", String(Int(max(0, min(2500, c.distance)))), Lang.unit("2500", "м"))
         end = (text, tr("Удар в дерево"), ""); set(.crash)
+        if autopilot { scheduleEncore() }
     }
     func refresh() {
         guard let d = drive else { return }
@@ -278,7 +324,7 @@ final class Game: ObservableObject {
         h.kmh = Int(v.rounded()); h.gear = c.gear; h.rev = (min(1, c.rpm / 6750) * 100).rounded() / 100; h.metres = m; h.time = c.t
         h.fill = route == .rally ? m.truncatingRemainder(dividingBy: 1000) / 1000 : m / 2500
         if route == .rally {
-            h.caption = previousBest.map { highWater >= $0 + 1 ? tr("Новый рекорд") : tr("Рекорд {0}", Lang.distance($0)) } ?? tr("Бесконечное ралли")
+            h.caption = practice ? tr(autopilot ? "Автопилот · без рекорда" : "Тренировка · без рекорда") : previousBest.map { highWater >= $0 + 1 ? tr("Новый рекорд") : tr("Рекорд {0}", Lang.distance($0)) } ?? tr("Бесконечное ралли")
             if let n = d.road.upcomingNote(m) {
                 h.icon = n.direction == 0 ? SprintGuide.paths[.finish]! : n.speed > 60 ? "M9 29V24Q9 18 15 13L24 4M14 4H24V14" : SprintGuide.paths[.tight]!
                 h.mirrored = n.direction < 0; h.over = n.direction != 0 && v > Double(n.speed) + 5
@@ -306,7 +352,7 @@ final class Game: ObservableObject {
 
     // MARK: touch
     private func feel(_ c: CarState) {
-        guard mode == .run || mode == .crash else { return }
+        guard mode == .run || mode == .crash, !autopilot else { return }     // the phone may be lying on a table
         haptics.feed(HapticFrame(active: mode == .run && !atGrid && !c.crashing, speed: c.speed, rpm: c.rpm, gear: c.gear,
                                  rough: sense.rough, slip: sense.slip, snow: sense.snow, load: sense.load, brake: sense.brake, hand: sense.hand,
                                  hits: sense.hits, hit: sense.hit.rawValue, hitLevel: sense.hitLevel, strokes: sense.strokes))
@@ -332,10 +378,13 @@ final class Game: ObservableObject {
             present { cb, out in d.drawTitle(cb, m, out: out) }
         case .run, .crash:
             let f = d.frame
-            if drag == nil && !d.car.crashing { let k = exp(-5.2 * dt); f.userYaw *= k; f.lookUp *= k; f.userRoll *= k }
+            if drag == nil && !d.car.crashing { let k = exp(-5.2 * dt), rest = autopilot && !f.reducedMotion ? pilot.glance : 0; f.userYaw = rest + (f.userYaw - rest) * k; f.lookUp *= k; f.userRoll *= k }
             var input = controls.read(assist: assist)
             if let t = debugThrottle { input.throttle = t }
             if mode == .crash { input = CarInput(assist: assist) }
+            // a firm hand on the pedals or wheel takes the car back; a tilted phone does not
+            if autopilot && mode == .run && takeover.step(gas: input.throttle, brake: input.brake, steer: steering == .tilt ? 0 : input.steer, hand: input.handbrake > 0.5, dt) { let held = controls.held; setAutopilot(false); controls.held = held }
+            if atGrid && autopilot { atGrid = false; started = true; unrank() }
             if atGrid && (input.throttle > 0.05 || input.brake > 0.05) { atGrid = false; started = true; online = OnlineBoard.Run(route, book) }
             if !atGrid {
                 carry += dt
@@ -465,6 +514,8 @@ final class Game: ObservableObject {
         case "sprint", "rally":
             choose(what == "sprint" ? .sprint : .rally)
             if let m = value("-at").flatMap(Double.init) { later(what == "sprint" ? 3 : 0.3) { self.drive?.reset(metres: m) } }
+        case "auto":
+            choose(.rally); later(2) { self.toggleAutopilot(); if a.contains("-clean") { self.showHUD = false } }
         case "pause", "audio", "seat", "controls", "touch", "radio":
             choose(.rally)
             later(2) { self.pause(); switch what { case "audio": self.openAudio(); case "seat": self.openSeat(); case "controls": self.sheet = .controls; case "touch": self.sheet = .touch; case "radio": self.radioOpen = true; default: break } }

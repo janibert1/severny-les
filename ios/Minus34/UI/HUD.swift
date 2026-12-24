@@ -8,7 +8,11 @@ struct HUDView: View {
         let h = hud.s
         ZStack(alignment: .topLeading) {
             if game.showHUD && !game.impact { readouts(h).allowsHitTesting(false) }
-            if !game.impact { buttons; if game.showHUD { controls(h) } }
+            if !game.impact {
+                let hidden = game.autopilot && !game.showHUD && !game.chrome
+                buttons.opacity(hidden ? 0 : 1).allowsHitTesting(!hidden).animation(.easeInOut(duration: 0.6), value: hidden)
+                if game.showHUD { if game.autopilot { speedo(h).hudShadow().at(p.l, 0, 300, p.h - p.b, .bottomLeading).allowsHitTesting(false) } else { controls(h) } }
+            }
             if let i = game.invite, game.showHUD, !game.impact { InviteView(text: i, p: p) }
             if game.hintOn && !game.impact {
                 Text(Lang.help).css(14.86, 450, Color(0xfffaf6), ls: 0.15).padding(.horizontal, 14).frame(height: 38)
@@ -49,8 +53,15 @@ struct HUDView: View {
         Button(action: act) { ZStack { Circle().fill(Color(0x080b10, 0.35)).overlay(Circle().strokeBorder(.white.opacity(0.145), lineWidth: 1)); Icon(d: d, line: 1.8).frame(width: s, height: s).foregroundColor(Color(0xf7f6f2)) }.frame(width: 44, height: 44) }.buttonStyle(Press()).accessibilityLabel(label)
     }
     private var buttons: some View {
-        HStack(spacing: 2) { HUDMovieButton(game: game, movie: game.movie); round(Art.wiper, tr("Взмах щёток"), 23) { game.wipe() }; round(Art.pause, tr("Пауза"), 21) { game.pause() } }
-            .at(p.w - p.r - 136, p.t, 136, 44, .trailing)
+        HStack(spacing: 2) { if game.autopilot { round(game.showHUD ? Art.eye : Art.eyeOff, tr("Интерфейс"), 21) { game.showHUD.toggle(); game.showChrome() } }; autoPill; HUDMovieButton(game: game, movie: game.movie); round(Art.wiper, tr("Взмах щёток"), 23) { game.wipe() }; round(Art.pause, tr("Пауза"), 21) { game.pause() } }
+            .at(p.w - p.r - 260, p.t, 260, 44, .trailing)
+    }
+    private var autoPill: some View {
+        let on = game.autopilot
+        return Button { game.toggleAutopilot() } label: {
+            Text(verbatim: "AUTO").css(12, on ? 700 : 520, on ? Color(0x14181e) : Color(0xf7f6f2), ls: 1.1).frame(width: 58, height: 32)
+                .background(Capsule().fill(on ? Color(0xffc48b) : Color(0x080b10, 0.35)).overlay(Capsule().strokeBorder(.white.opacity(on ? 0 : 0.145), lineWidth: 1))).frame(width: 62, height: 44)
+        }.buttonStyle(Press()).accessibilityLabel(tr("Автопилот")).accessibilityAddTraits(on ? .isSelected : [])
     }
     /// Jan's steering controls, unchanged from the first version
     private func controls(_ h: HUDState) -> some View {

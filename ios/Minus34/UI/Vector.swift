@@ -72,6 +72,7 @@ enum Art {
     static let globe = "M12 2.5a9.5 9.5 0 1 0 0 19a9.5 9.5 0 1 0 0-19M2.5 12h19M12 2.5q-8 9.5 0 19M12 2.5q8 9.5 0 19"
     static let person = "M12 4a4 4 0 1 0 0 8a4 4 0 1 0 0-8M4.5 20c0-7.5 15-7.5 15 0"
     static let trophy = "M6.5 4h11v4.5c0 3.8-2.6 6.5-5.5 6.5s-5.5-2.7-5.5-6.5zM6 6H2.5q0 6 5 6M18 6h3.5q0 6-5 6M12 15v5m-4 0h8"
+    static let eye = "M2 12Q12 1 22 12Q12 23 2 12ZM9 12a3 3 0 1 0 6 0a3 3 0 1 0-6 0", eyeOff = eye + "M4 20L20 4"
     static let wiper = "M2 7Q12 2 22 7l-3.5 10Q12 15 5.5 17ZM12 20l5-11", pause = "M8 5v14m8-14v14", menu = "M5 5h14M5 12h14M5 19h14"
     static let sound = "M3 9v6h4l5 4V5L7 9ZM16 9q3 3 0 6M19 6q6 6 0 12", mute = "M3 9v6h4l5 4V5L7 9ZM16 9l6 6m0-6-6 6"
     static let phone = "M7 2h10v20H7ZM11 19h2", touch = "M3 5h7v6H3zM14 5h7v6h-7zM3 15h18v4H3z", bars = "M3 10v4m4-8v12m5-15v18m5-15v12m4-8v4"

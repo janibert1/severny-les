@@ -16,6 +16,11 @@ final class Controls {
     private let motion = CMMotionManager()
     private var tilt = 0.0, last: [Bool] = [false, false, false, false]
 
+    /// what fingers on the screen are holding, so a change of driver need not drop it
+    var held: (steer: Double, throttle: Double, brake: Double, handbrake: Double) {
+        get { (steer, throttle, brake, handbrake) }
+        set { (steer, throttle, brake, handbrake) = newValue; waitForTriggers = false }
+    }
     func release() { steer = 0; throttle = 0; brake = 0; handbrake = 0; waitForTriggers = true }
     private func tiltUpdates() {
         guard style == .tilt, motion.isDeviceMotionAvailable else { motion.stopDeviceMotionUpdates(); tilt = 0; return }
